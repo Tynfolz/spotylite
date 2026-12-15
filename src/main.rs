@@ -356,6 +356,8 @@ struct App {
     dj_talk_at: Option<Instant>,
     /// Отладочный режим `--fast`: опрашивать Spotify часто даже в фоне.
     fast_poll: bool,
+    /// Видимость «светофора» в углу (плавно появляется у верхнего края).
+    title_alpha: f32,
     /// Играет именно наше устройство Spotylite (а не телефон/другой компьютер).
     playback_ours: bool,
     /// Сколько треков прошло с момента последней «умной» вставки.
@@ -466,6 +468,7 @@ impl App {
             dj_talk: false,
             dj_talk_at: None,
             fast_poll: std::env::args().any(|a| a == "--fast"),
+            title_alpha: 0.0,
             playback_ours: false,
             smart_mark: 0,
             last_pick: Instant::now(),
@@ -1567,6 +1570,7 @@ impl App {
             self.settings_dirty = Some(Instant::now());
         }
 
+        // Верхняя панель с поиском — как и раньше, всегда на месте.
         egui::TopBottomPanel::top("top")
             .exact_height(62.0)
             .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(24, 12)))
@@ -1621,6 +1625,153 @@ impl App {
             .show(ctx, |ui| self.content(ui));
 
         self.toast_ui(ctx);
+        self.window_chrome(ctx);
+    }
+
+    /// Свой заголовок окна: три кружка слева сверху (появляются при наведении),
+    /// невидимая полоса перетаскивания и рамки изменения размера.
+    /// Системные украшения отключены, поэтому всё это рисуем и обрабатываем сами.
+    fn window_chrome(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let near_top = ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| p.y <= screen.top() + 30.0)
+            .unwrap_or(false);
+        // Плавное появление/исчезновение, чтобы не мигало на границе.
+        let dt = ctx.input(|i| i.stable_dt.min(0.1));
+        let target = if near_top { 1.0 } else { 0.0 };
+        if (target - self.title_alpha).abs() > 0.004 {
+            let k = 1.0 - (-dt / 0.10).exp();
+            self.title_alpha += (target - self.title_alpha) * k;
+            ctx.request_repaint();
+        } else {
+            self.title_alpha = target;
+        }
+        let a = self.title_alpha.clamp(0.0, 1.0);
+        let tint = |c: egui::Color32| {
+            egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * a) as u8)
+        };
+        let glyph_col =
+            egui::Color32::from_rgba_unmultiplied(0x3a, 0x22, 0x1e, (200.0 * a) as u8);
+        let dots = [
+            (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
+            (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "–"),
+            (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "+"),
+        ];
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        egui::Area::new(egui::Id::new("window_chrome"))
+            .fixed_pos(screen.left_top())
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                // Фон области: только маленький уголок под кружками, иначе
+                // невидимая область перехватывала бы клики у всего окна.
+                let _ = ui.allocate_exact_size(Vec2::new(84.0, 24.0), Sense::hover());
+
+                // --- три кружка ---
+                if a > 0.01 {
+                    for (i, (col, glyph)) in dots.iter().enumerate() {
+                        let center = egui::pos2(16.0 + i as f32 * 20.0, 15.0);
+                        let rect = Rect::from_center_size(center, Vec2::splat(18.0));
+                        let resp =
+                            ui.interact(rect, egui::Id::new(("traffic", i)), Sense::click());
+                        ui.painter().circle_filled(center, 6.0, tint(*col));
+                        if resp.hovered() {
+                            ui.painter().text(
+                                center,
+                                Align2::CENTER_CENTER,
+                                glyph,
+                                FontId::proportional(11.0),
+                                glyph_col,
+                            );
+                        }
+                        if resp.clicked() {
+                            ui.ctx().send_viewport_cmd(match i {
+                                0 => egui::ViewportCommand::Close,
+                                1 => egui::ViewportCommand::Minimized(true),
+                                _ => egui::ViewportCommand::Maximized(!maximized),
+                            });
+                        }
+                    }
+                }
+
+                // --- перетаскивание за пустую полоску вверху слева ---
+                // Правую панель и поиск не трогаем: там свои кнопки.
+                {
+                    let right = screen.left() + self.settings.sidebar_w.max(96.0);
+                    let strip = Rect::from_min_max(
+                        egui::pos2(screen.left() + 80.0, screen.top()),
+                        egui::pos2(right, screen.top() + 24.0),
+                    );
+                    let resp =
+                        ui.interact(strip, egui::Id::new("title_drag"), Sense::click_and_drag());
+                    if resp.drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if resp.double_clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                }
+
+                // --- рамки изменения размера ---
+                if !maximized {
+                    let e = 6.0;
+                    let (l, t, r, b) = (screen.left(), screen.top(), screen.right(), screen.bottom());
+                    let p = |x: f32, y: f32| egui::pos2(x, y);
+                    let zones = [
+                        (Rect::from_min_max(p(l + e, t), p(r - e, t + e)), egui::ResizeDirection::North),
+                        (Rect::from_min_max(p(l + e, b - e), p(r - e, b)), egui::ResizeDirection::South),
+                        (Rect::from_min_max(p(l, t + e), p(l + e, b - e)), egui::ResizeDirection::West),
+                        (Rect::from_min_max(p(r - e, t + e), p(r, b - e)), egui::ResizeDirection::East),
+                        (Rect::from_min_max(p(l, t), p(l + e, t + e)), egui::ResizeDirection::NorthWest),
+                        (Rect::from_min_max(p(r - e, t), p(r, t + e)), egui::ResizeDirection::NorthEast),
+                        (Rect::from_min_max(p(l, b - e), p(l + e, b)), egui::ResizeDirection::SouthWest),
+                        (Rect::from_min_max(p(r - e, b - e), p(r, b)), egui::ResizeDirection::SouthEast),
+                    ];
+                    for (i, (rect, dir)) in zones.into_iter().enumerate() {
+                        let resp = ui.interact(
+                            rect,
+                            egui::Id::new(("resize_edge", i)),
+                            Sense::drag(),
+                        );
+                        if resp.hovered() || resp.dragged() {
+                            ui.ctx().set_cursor_icon(match dir {
+                                egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                                    egui::CursorIcon::ResizeVertical
+                                }
+                                egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                                    egui::CursorIcon::ResizeHorizontal
+                                }
+                                egui::ResizeDirection::NorthEast
+                                | egui::ResizeDirection::SouthWest => {
+                                    egui::CursorIcon::ResizeNeSw
+                                }
+                                _ => egui::CursorIcon::ResizeNwSe,
+                            });
+                        }
+                        if resp.drag_started() {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                        }
+                    }
+                }
+            });
+    }
+
+    /// Перетаскивание окна за верхнюю полосу (она же — место для «светофора»).
+    fn drag_window(&self, ui: &egui::Ui, id: &str) {
+        let mut rect = ui.max_rect();
+        // Захватываем и верхний отступ панели, чтобы «за пустое место» тоже тащилось.
+        rect.min.y -= 12.0;
+        let resp = ui.interact(rect, egui::Id::new(id), Sense::click_and_drag());
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if resp.double_clicked() {
+            let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
     }
 
     /// Всплывающая подсказка над нижней панелью (умный шафл, DJ и т.п.).
@@ -1649,6 +1800,8 @@ impl App {
     }
 
     fn topbar(&mut self, ui: &mut egui::Ui) {
+        // Пустые места панели тоже тащат окно (виджеты поверх получают клик первыми).
+        self.drag_window(ui, "top_drag");
         ui.horizontal(|ui| {
             if !self.history.is_empty() {
                 let back = egui::Button::new(RichText::new("←").size(16.0).color(TXT))
@@ -1717,7 +1870,7 @@ impl App {
         let mut go: Option<View> = None;
         let mut pin_toggle: Option<String> = None;
 
-        ui.add_space(2.0);
+        ui.add_space(12.0);
         // Логотип кликабелен по всей ширине строки и возвращает на главную.
         // В узком режиме прячем подпись только тогда, когда она реально не влезает.
         let (logo_rect, logo) =
@@ -5175,6 +5328,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 740.0])
             .with_min_inner_size([900.0, 600.0])
+            // Системный заголовок не нужен: рисуем свой «светофор» как в macOS.
+            .with_decorations(false)
             // Обычное окно, не «поверх всех».
             .with_window_level(egui::WindowLevel::Normal)
             .with_icon(brand_icon(64))
