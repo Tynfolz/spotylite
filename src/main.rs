@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod fade;
 mod net;
 mod oauth;
 mod player;
@@ -32,6 +33,40 @@ const MINI_MAX_W: f32 = 720.0;
 const MINI_MIN_H: f32 = 78.0;
 const MINI_MAX_H: f32 = 220.0;
 
+/// История изменений для вкладки «Что нового».
+const CHANGELOG: &[(&str, &str, &[&str])] = &[
+    (
+        "0.1.4",
+        "сейчас",
+        &[
+            "Вкладка «Что нового» в правом верхнем углу.",
+            "Поиск по названию, исполнителю и альбому внутри плейлиста.",
+            "Создание плейлистов прямо из левой панели.",
+            "Выбор устройства вывода звука в настройках.",
+            "Переключатель треков с пометкой 18+ (explicit).",
+            "Плавный переход между треками: затухание в конце и нарастание в начале (0–12 с).",
+        ],
+    ),
+    (
+        "0.1.3",
+        "ранее",
+        &[
+            "Мини-плеер тянется за края и углы, раскладка подстраивается под размер.",
+            "Пределы мини-окна: 244×78 … 720×220, размер запоминается.",
+            "Зоны ресайза стоят на настоящих краях окна — больше нет дрожания.",
+        ],
+    ),
+    (
+        "0.1.2",
+        "ранее",
+        &[
+            "Мини-плеер поверх всех окон: обложка, трек, строка текста, управление.",
+            "Своё окно без системного заголовка, «светофор» как в macOS.",
+            "Своя иконка приложения и логотип-перо.",
+        ],
+    ),
+];
+
 /// Сколько обложек держим в видеопамяти. Каждая — 64…640 px в RGBA;
 /// 240 штук в худшем случае ≈ 60–90 МБ, обычно заметно меньше.
 const MAX_TEXTURES: usize = 240;
@@ -48,6 +83,8 @@ enum View {
     Album(String, String),
     /// Страница настроек.
     Settings,
+    /// «Что нового» — список изменений приложения.
+    New,
 }
 
 /// Где в окне показывать часы (выбирается в настройках).
@@ -116,6 +153,12 @@ struct Settings {
     year_links: String,
     /// id избранных плейлистов.
     pinned: Vec<String>,
+    /// Показывать треки с пометкой 18+ (explicit).
+    explicit: bool,
+    /// Длительность плавного перехода между треками, секунды (0 — выключен).
+    fade: f32,
+    /// Порядок плейлистов в левой панели (id), задаётся перетаскиванием.
+    order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -132,6 +175,9 @@ impl Default for Settings {
             sidebar_w: 236.0,
             year_links: String::new(),
             pinned: Vec::new(),
+            explicit: true,
+            fade: 4.0,
+            order: Vec::new(),
         }
     }
 }
@@ -410,6 +456,27 @@ struct App {
     /// Когда настройки изменились — сохраняем чуть позже (при перетаскивании
     /// края панели не пишем файл на каждый кадр).
     settings_dirty: Option<Instant>,
+    /// id плейлиста, который сейчас тянут мышью в левой панели.
+    dragging: Option<String>,
+
+    /// Громкость аудиосессии Soloist — для плавных переходов между треками.
+    fade: fade::SessionFade,
+    /// URI трека, для которого уже начали нарастать.
+    fade_uri: String,
+    /// Когда началось нарастание после смены трека.
+    fade_in_at: Option<Instant>,
+    /// Последняя выставленная доля громкости (0..1).
+    fade_gain: f32,
+
+    /// Фильтр по трекам внутри открытого плейлиста.
+    pl_search: String,
+    /// Диалог создания плейлиста.
+    pl_dialog: bool,
+    pl_name: String,
+    pl_desc: String,
+    pl_private: bool,
+    pl_creating: bool,
+    pl_err: Option<String>,
 }
 
 impl App {
@@ -514,6 +581,18 @@ impl App {
             vis: visualizer::Visualizer::start(),
             settings: Settings::load(),
             settings_dirty: None,
+            dragging: None,
+            fade: fade::SessionFade::new(),
+            fade_uri: String::new(),
+            fade_in_at: None,
+            fade_gain: 1.0,
+            pl_search: String::new(),
+            pl_dialog: false,
+            pl_name: String::new(),
+            pl_desc: String::new(),
+            pl_private: true,
+            pl_creating: false,
+            pl_err: None,
         };
         // автовход, если токен уже есть
         if let Some(t) = oauth::load() {
@@ -778,6 +857,13 @@ impl App {
                 self.view = View::Settings;
                 self.artist = None;
                 self.loading = false;
+                // Список устройств мог устареть — обновим при открытии.
+                self.ctrl(api::Req::Devices);
+            }
+            View::New => {
+                self.view = View::New;
+                self.artist = None;
+                self.loading = false;
             }
             View::Liked => {
                 self.view = View::Liked;
@@ -798,6 +884,7 @@ impl App {
             View::Playlist(id, name) => {
                 self.view = View::Playlist(id.clone(), name);
                 self.artist = None;
+                self.pl_search.clear();
                 self.tracks.clear();
                 self.req(api::Req::PlaylistTracks(id));
             }
@@ -938,7 +1025,36 @@ impl App {
                         let img = pl.image.clone();
                         self.want_image(img);
                     }
-                    self.playlists = p;
+                    // Разворачиваем список в пользовательский порядок (если задан).
+                    if !self.settings.order.is_empty() {
+                        let mut by_id: HashMap<String, api::Playlist> =
+                            p.into_iter().map(|pl| (pl.id.clone(), pl)).collect();
+                        let mut out: Vec<api::Playlist> = Vec::new();
+                        for id in &self.settings.order {
+                            if let Some(pl) = by_id.remove(id) {
+                                out.push(pl);
+                            }
+                        }
+                        // Всё, чего не было в сохранённом порядке, — в конец.
+                        let mut rest: Vec<(String, api::Playlist)> = by_id.into_iter().collect();
+                        rest.sort_by(|a, b| a.0.cmp(&b.0));
+                        out.extend(rest.into_iter().map(|(_, pl)| pl));
+                        self.playlists = out;
+                    } else {
+                        self.playlists = p;
+                    }
+                }
+                api::Evt::PlaylistCreated(pl) => {
+                    self.want_image(pl.image.clone());
+                    if !pl.id.is_empty() && !self.playlists.iter().any(|x| x.id == pl.id) {
+                        self.playlists.insert(0, pl.clone());
+                    }
+                    self.pl_creating = false;
+                    self.pl_dialog = false;
+                    self.toast("Плейлист создан");
+                    if !pl.id.is_empty() {
+                        self.navigate(View::Playlist(pl.id, pl.name));
+                    }
                 }
                 api::Evt::HomeSections(s) => {
                     for sec in &s {
@@ -1165,6 +1281,10 @@ impl App {
                 }
                 api::Evt::Error(e) => {
                     self.loading = false;
+                    if self.pl_creating {
+                        self.pl_creating = false;
+                        self.pl_err = Some(e.clone());
+                    }
                     self.err = Some(e);
                 }
                 _ => {}
@@ -1278,7 +1398,15 @@ impl App {
     /// Треки текущего списка в выбранном порядке.
     /// Исходный `tracks` не меняем: «По умолчанию» всегда возвращает порядок Spotify.
     fn sorted_list(&self) -> Vec<api::Track> {
-        let mut list = self.tracks.clone();
+        // Скрытые «18+» треки и фильтр внутри плейлиста.
+        let q = self.pl_search.trim().to_lowercase();
+        let mut list: Vec<api::Track> = self
+            .tracks
+            .iter()
+            .filter(|t| self.settings.explicit || !t.explicit)
+            .filter(|t| self.track_matches(t, &q))
+            .cloned()
+            .collect();
         if self.sort == SortMode::Default {
             return list;
         }
@@ -1302,6 +1430,14 @@ impl App {
             list.reverse();
         }
         list
+    }
+
+    /// Подходит ли трек под строку поиска внутри плейлиста.
+    fn track_matches(&self, t: &api::Track, q: &str) -> bool {
+        q.is_empty()
+            || t.name.to_lowercase().contains(q)
+            || t.artists.to_lowercase().contains(q)
+            || t.album.to_lowercase().contains(q)
     }
 
     fn play_from(&mut self, list: Vec<api::Track>, index: usize) {
@@ -1570,6 +1706,73 @@ impl App {
     }
 
     // ================= основной экран =================
+    /// Плавный переход: гасим звук Spotify в конце трека и поднимаем в начале.
+    fn tick_fade(&mut self, ctx: &egui::Context) {
+        let skip = self.seeking
+            || self
+                .seek_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+        let fade_s = self.settings.fade.clamp(0.0, 12.0);
+        let active = self.screen == Screen::Main
+            && fade_s >= 0.5
+            && self.playback_ours
+            && self.playing
+            && !self.dj_talk
+            && !skip
+            && self.dur > 0
+            && self.now.is_some();
+        if !active {
+            if self.fade_gain < 1.0 {
+                self.fade.release();
+                self.fade_gain = 1.0;
+            }
+            self.fade_in_at = None;
+            self.fade_uri.clear();
+            return;
+        }
+        let fade_ms = (fade_s * 1000.0) as u32;
+
+        let uri = self.now.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+        if uri != self.fade_uri {
+            if !self.fade_uri.is_empty() && self.fade_in_at.is_none() {
+                self.fade_in_at = Some(Instant::now());
+            }
+            self.fade_uri = uri;
+        }
+
+        let pos = self
+            .pos
+            .saturating_add(self.pos_at.elapsed().as_millis() as u32);
+        let remain = self.dur.saturating_sub(pos);
+        let mut gain = if remain < fade_ms {
+            remain as f32 / fade_ms as f32
+        } else {
+            1.0
+        };
+        // Трек кончился, а новый ещё не пришёл от Spotify — начинаем
+        // нарастание сразу, чтобы не ждать следующего опроса.
+        if remain == 0 && self.fade_in_at.is_none() {
+            self.fade_in_at = Some(Instant::now());
+        }
+        if let Some(t) = self.fade_in_at {
+            let f = t.elapsed().as_millis() as f32 / fade_ms as f32;
+            if f >= 1.0 {
+                self.fade_in_at = None;
+            } else {
+                gain = gain.min(f);
+            }
+        }
+
+        if (gain - self.fade_gain).abs() >= 0.004 || (gain >= 1.0 && self.fade_gain < 1.0) {
+            self.fade.set(visualizer::soloist_pid(), gain);
+            self.fade_gain = gain;
+        }
+        if gain < 1.0 || self.fade_in_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     fn main_ui(&mut self, ctx: &egui::Context) {
         // Ctrl+M — мини-плеер поверх всех окон.
         if ctx.input_mut(|i| {
@@ -2283,7 +2486,7 @@ impl App {
             let clock_here =
                 self.settings.clock && self.settings.clock_pos == ClockPos::TopRight;
             // Справа живут кружки окна и часы с именем — оставляем для них место.
-            let reserve = (if clock_here { 340.0 } else { 220.0 }) + 84.0;
+            let reserve = (if clock_here { 340.0 } else { 220.0 }) + 84.0 + 118.0;
             let resp = ui.add_sized(
                 [(ui.available_width() - reserve).max(120.0), 36.0],
                 egui::TextEdit::singleline(&mut self.search)
@@ -2320,8 +2523,9 @@ impl App {
                     );
                     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                     let dots = [
-                        (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "+"),
-                        (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "–"),
+                        // Жёлтый — разворот на весь экран, зелёный — сворачивание.
+                        (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "–"),
+                        (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "+"),
                         (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
                     ];
                     for (i, (col, glyph)) in dots.iter().enumerate() {
@@ -2344,8 +2548,8 @@ impl App {
                         }
                         if resp.clicked() {
                             ui.ctx().send_viewport_cmd(match i {
-                                0 => egui::ViewportCommand::Maximized(!maximized),
-                                1 => egui::ViewportCommand::Minimized(true),
+                                0 => egui::ViewportCommand::Minimized(true),
+                                1 => egui::ViewportCommand::Maximized(!maximized),
                                 _ => egui::ViewportCommand::Close,
                             });
                         }
@@ -2359,6 +2563,20 @@ impl App {
                     ui.add_space(10.0);
                 }
                 ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
+                ui.add_space(6.0);
+                let new_btn = egui::Button::new(
+                    RichText::new("Что нового").size(12.5).color(TXT),
+                )
+                .fill(CARD)
+                .corner_radius(8)
+                .min_size(Vec2::new(96.0, 27.0));
+                if ui
+                    .add(new_btn)
+                    .on_hover_text("Что изменилось в spotylite")
+                    .clicked()
+                {
+                    self.navigate(View::New);
+                }
             });
         });
     }
@@ -2384,6 +2602,7 @@ impl App {
         let compact = self.settings.compact_side || self.settings.sidebar_w < 165.0;
         let mut go: Option<View> = None;
         let mut pin_toggle: Option<String> = None;
+        let mut create_pl = false;
 
         ui.add_space(12.0);
         // Логотип кликабелен по всей ширине строки и возвращает на главную.
@@ -2421,7 +2640,6 @@ impl App {
         ui.add_space(14.0);
 
         let nav_items = [
-            ("", "Главная", View::Home),
             ("♥", "Любимые треки", View::Liked),
             ("⚙", "Настройки", View::Settings),
         ];
@@ -2438,7 +2656,6 @@ impl App {
                 p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x13, 0x16, 0x1c));
             }
             let col = if active { TXT } else { MUT };
-            // Домик рисуем сами: подходящего символа нет в шрифте, вместо него был квадрат.
             let icon_rect = if compact {
                 Rect::from_center_size(rect.center(), Vec2::splat(17.0))
             } else {
@@ -2447,9 +2664,7 @@ impl App {
                     Vec2::splat(17.0),
                 )
             };
-            if matches!(target, View::Home) {
-                paint_home(p, icon_rect, col);
-            } else if compact {
+            if compact {
                 p.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -2505,6 +2720,18 @@ impl App {
             .show(ui, |ui| {
                 if compact {
                     ui.spacing_mut().item_spacing.y = 10.0;
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("+").size(15.0).color(TXT))
+                                .fill(CARD)
+                                .corner_radius(8)
+                                .min_size(Vec2::new(28.0, 24.0)),
+                        )
+                        .on_hover_text("Создать плейлист")
+                        .clicked()
+                    {
+                        create_pl = true;
+                    }
                     for pl in &rows {
                         let active = matches!(&self.view, View::Playlist(id, _) if *id == pl.id);
                         let (open, pin) =
@@ -2534,7 +2761,23 @@ impl App {
                     }
                     ui.add_space(16.0);
                 }
-                ui.label(RichText::new("ПЛЕЙЛИСТЫ").size(11.0).strong().color(MUT));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("ПЛЕЙЛИСТЫ").size(11.0).strong().color(MUT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("+").size(14.0).color(TXT))
+                                    .fill(CARD)
+                                    .corner_radius(6)
+                                    .min_size(Vec2::new(22.0, 20.0)),
+                            )
+                            .on_hover_text("Создать плейлист")
+                            .clicked()
+                        {
+                            create_pl = true;
+                        }
+                    });
+                });
                 ui.add_space(6.0);
                 if playlists.is_empty() {
                     ui.label(RichText::new("Пока пусто").size(12.0).color(MUT));
@@ -2552,6 +2795,13 @@ impl App {
                 }
             });
 
+        // Отпустили кнопку — перетаскивание закончено: запоминаем порядок.
+        if self.dragging.is_some() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+            self.dragging = None;
+            self.settings.order = self.playlists.iter().map(|p| p.id.clone()).collect();
+            self.settings_dirty = Some(Instant::now());
+        }
+
         if let Some(id) = pin_toggle {
             if let Some(pos) = self.settings.pinned.iter().position(|x| x == &id) {
                 self.settings.pinned.remove(pos);
@@ -2559,6 +2809,13 @@ impl App {
                 self.settings.pinned.push(id);
             }
             self.settings_dirty = Some(Instant::now());
+        }
+        if create_pl {
+            self.pl_name.clear();
+            self.pl_desc.clear();
+            self.pl_private = true;
+            self.pl_err = None;
+            self.pl_dialog = true;
         }
         if let Some(v) = go {
             self.navigate(v);
@@ -2581,7 +2838,7 @@ impl App {
             let inner = ui.available_width();
             let sz = inner.min(self.settings.cover_sz.clamp(10.0, 220.0));
             let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(inner, sz + 4.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(inner, sz + 4.0), Sense::click_and_drag());
             let img = Rect::from_center_size(
                 egui::pos2(rect.center().x, rect.top() + sz / 2.0),
                 Vec2::splat(sz),
@@ -2656,11 +2913,14 @@ impl App {
                     star_col,
                 );
             }
+            self.drag_row(&resp, &pl.id);
             let resp = resp.on_hover_text(&pl.name);
             (resp.clicked() && !star_clicked, star_clicked)
         } else {
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 34.0),
+                Sense::click_and_drag(),
+            );
             let star = Rect::from_center_size(
                 egui::pos2(rect.right() - 16.0, rect.center().y),
                 Vec2::splat(24.0),
@@ -2673,8 +2933,18 @@ impl App {
                     "Добавить в избранное"
                 });
             let p = ui.painter();
-            if active || resp.hovered() {
+            // Пока строку тянут, подсветка остаётся включённой.
+            let dragging = self.dragging.as_deref() == Some(pl.id.as_str());
+            if active || resp.hovered() || dragging {
                 p.rect_filled(rect, CornerRadius::same(6), CARD);
+            }
+            if dragging {
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
             }
             // мини-обложка плейлиста слева от названия
             let icon = Rect::from_min_size(
@@ -2718,7 +2988,29 @@ impl App {
                     MUT
                 },
             );
+            self.drag_row(&resp, &pl.id);
             (resp.clicked() && !sresp.clicked(), sresp.clicked())
+        }
+    }
+
+    /// Перетаскивание плейлиста мышью: запоминаем, какую строку тянут, и при
+    /// наведении на другую строку меняем их местами сразу, на ходу.
+    fn drag_row(&mut self, resp: &egui::Response, id: &str) {
+        if resp.drag_started() {
+            self.dragging = Some(id.to_string());
+            return;
+        }
+        let Some(drag_id) = self.dragging.clone() else {
+            return;
+        };
+        if drag_id == id || !resp.contains_pointer() {
+            return;
+        }
+        if let (Some(from), Some(to)) = (
+            self.playlists.iter().position(|x| x.id == drag_id),
+            self.playlists.iter().position(|x| x.id == id),
+        ) {
+            self.playlists.swap(from, to);
         }
     }
 
@@ -2736,6 +3028,10 @@ impl App {
             self.settings_page(ui);
             return;
         }
+        if matches!(self.view, View::New) {
+            self.new_page(ui);
+            return;
+        }
         let (title, subtitle) = match &self.view {
             View::Home => ("Главная".to_string(), "Выбери плейлист в списке слева".to_string()),
             View::Search => (
@@ -2744,9 +3040,22 @@ impl App {
             ),
             View::Liked => ("Любимые треки".to_string(), format!("{} треков", self.tracks.len())),
             View::Playlist(_, name) => (name.clone(), format!("{} треков", self.tracks.len())),
-            View::Artist(..) | View::Album(..) | View::Settings => {
+            View::Artist(..) | View::Album(..) | View::Settings | View::New => {
                 (String::new(), String::new())
             }
+        };
+        let in_playlist = matches!(self.view, View::Playlist(..) | View::Liked);
+        let subtitle = if in_playlist && !self.pl_search.trim().is_empty() {
+            let q = self.pl_search.trim().to_lowercase();
+            let n = self
+                .tracks
+                .iter()
+                .filter(|t| self.settings.explicit || !t.explicit)
+                .filter(|t| self.track_matches(t, &q))
+                .count();
+            format!("найдено {n} из {}", self.tracks.len())
+        } else {
+            subtitle
         };
 
         ui.horizontal(|ui| {
@@ -2810,6 +3119,39 @@ impl App {
                 });
             }
         });
+        if in_playlist {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let w = ui.available_width().min(320.0);
+                ui.add_sized(
+                    [w, 27.0],
+                    egui::TextEdit::singleline(&mut self.pl_search)
+                        .hint_text("Поиск в плейлисте: название, исполнитель, альбом…")
+                        .margin(Vec2::new(10.0, 4.0)),
+                );
+                if !self.pl_search.is_empty() {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Сбросить фильтр")
+                        .clicked()
+                    {
+                        self.pl_search.clear();
+                    }
+                    let q = self.pl_search.trim().to_lowercase();
+                    let n = self
+                        .tracks
+                        .iter()
+                        .filter(|t| self.settings.explicit || !t.explicit)
+                        .filter(|t| self.track_matches(t, &q))
+                        .count();
+                    ui.label(
+                        RichText::new(format!("{n} из {}", self.tracks.len()))
+                            .size(11.5)
+                            .color(MUT),
+                    );
+                }
+            });
+        }
         ui.add_space(8.0);
 
         self.err_banner(ui);
@@ -3304,6 +3646,179 @@ impl App {
     }
 
     /// Страница настроек: какие разделы видны и где рисовать часы.
+    /// Вкладка «Что нового»: короткая история изменений.
+    fn new_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Что нового").size(26.0).strong().color(TXT));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Коротко о том, что появилось в последних версиях")
+                .size(12.0)
+                .color(MUT),
+        );
+        ui.add_space(14.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("whats_new")
+            .show(ui, |ui| {
+                for (ver, when, items) in CHANGELOG {
+                    egui::Frame::NONE
+                        .fill(CARD)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width().min(760.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(*ver)
+                                        .size(14.0)
+                                        .strong()
+                                        .color(ACCENT),
+                                );
+                                ui.label(RichText::new(*when).size(11.5).color(MUT));
+                            });
+                            ui.add_space(7.0);
+                            for it in *items {
+                                ui.horizontal_top(|ui| {
+                                    ui.label(
+                                        RichText::new("•").size(13.0).color(ACCENT),
+                                    );
+                                    ui.label(
+                                        RichText::new(*it)
+                                            .size(12.5)
+                                            .color(TXT),
+                                    );
+                                });
+                                ui.add_space(3.0);
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+            });
+    }
+
+    /// Окно создания плейлиста.
+    fn playlist_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pl_dialog {
+            return;
+        }
+        let mut open = true;
+        let mut create = false;
+        let mut cancel = false;
+        // Затемняем фон и перехватываем клики, чтобы окно ощущалось модальным.
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("pl_dialog_dim"))
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+                let _ = resp;
+            });
+        egui::Window::new(RichText::new("Новый плейлист").size(16.0).strong().color(TXT))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.add_space(2.0);
+                ui.label(RichText::new("Название").size(11.0).strong().color(MUT));
+                ui.add_space(3.0);
+                let name = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.pl_name)
+                        .hint_text("Например, «В дорогу»")
+                        .margin(Vec2::new(10.0, 6.0)),
+                );
+                if name.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    create = true;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Описание (необязательно)")
+                        .size(11.0)
+                        .strong()
+                        .color(MUT),
+                );
+                ui.add_space(3.0);
+                ui.add_sized(
+                    [ui.available_width(), 64.0],
+                    egui::TextEdit::multiline(&mut self.pl_desc)
+                        .hint_text("Пара слов о подборке")
+                        .margin(Vec2::new(10.0, 6.0)),
+                );
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.pl_private, "Приватный — виден только мне");
+                if let Some(e) = &self.pl_err {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(e)
+                            .size(11.5)
+                            .color(Color32::from_rgb(255, 120, 110)),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let ready = !self.pl_name.trim().is_empty() && !self.pl_creating;
+                    let btn = egui::Button::new(
+                        RichText::new(if self.pl_creating {
+                            "Создаю…"
+                        } else {
+                            "Создать плейлист"
+                        })
+                        .size(13.0)
+                        .strong()
+                        .color(if ready { Color32::BLACK } else { MUT }),
+                    )
+                    .fill(if ready { ACCENT } else { CARD })
+                    .corner_radius(8)
+                    .min_size(Vec2::new(170.0, 32.0));
+                    if ui.add_enabled(ready, btn).clicked() {
+                        create = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Отмена").size(12.5).color(TXT))
+                                .fill(CARD)
+                                .corner_radius(8)
+                                .min_size(Vec2::new(84.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            });
+        if !open || cancel {
+            self.pl_dialog = false;
+            self.pl_creating = false;
+            return;
+        }
+        if create && !self.pl_creating {
+            let user = self.profile.id.clone();
+            if user.is_empty() {
+                self.pl_err = Some(
+                    "Профиль ещё загружается — попробуй через секунду.".into(),
+                );
+            } else if self.pl_name.trim().is_empty() {
+                self.pl_err = Some("Впиши название плейлиста.".into());
+            } else {
+                self.pl_creating = true;
+                self.pl_err = None;
+                self.req(api::Req::CreatePlaylist {
+                    user,
+                    name: self.pl_name.trim().to_string(),
+                    desc: self.pl_desc.trim().to_string(),
+                    public: !self.pl_private,
+                });
+            }
+        }
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(RichText::new("Настройки").size(26.0).strong().color(TXT));
@@ -3317,6 +3832,7 @@ impl App {
 
         let mut s = self.settings.clone();
         let mut changed = false;
+        let mut restart = false;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -3327,6 +3843,100 @@ impl App {
                     ui.label(RichText::new(t).size(11.0).strong().color(MUT));
                     ui.add_space(4.0);
                 };
+
+                head(ui, "ВОСПРОИЗВЕДЕНИЕ");
+                changed |= ui
+                    .checkbox(&mut s.explicit, "Показывать треки с пометкой 18+")
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut s.fade, 0.0..=12.0)
+                            .text("Плавный переход")
+                            .suffix(" с"),
+                    )
+                    .changed();
+                ui.scope(|ui| {
+                    ui.set_max_width(640.0);
+                    ui.label(
+                        RichText::new(
+                            "0 — выключено. В конце трека громкость плавно гаснет, \
+                             в начале следующего — поднимается. Действует только на \
+                             звук Spotify (Soloist), не на всю систему.",
+                        )
+                        .size(11.5)
+                        .color(MUT),
+                    );
+                });
+
+                head(ui, "УСТРОЙСТВО ВЫВОДА");
+                if self.devices.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Список пуст: звук ещё не подключён. Запусти воспроизведение \
+                             в Spotify — устройство «Spotylite» появится здесь.",
+                        )
+                        .size(11.5)
+                        .color(MUT),
+                    );
+                } else {
+                    let mut pick: Option<String> = None;
+                    for d in &self.devices {
+                        let on = self.device_id.as_deref() == Some(d.id.as_str());
+                        let label = if d.is_active {
+                            format!("{}  ·  активное", d.name)
+                        } else {
+                            d.name.clone()
+                        };
+                        if ui.radio(on, label).clicked() && !on {
+                            pick = Some(d.id.clone());
+                        }
+                    }
+                    if let Some(id) = pick {
+                        self.device_id = Some(id.clone());
+                        self.ctrl(api::Req::Transfer(id));
+                        self.toast("Устройство вывода переключено");
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Обновить список").size(12.0).color(TXT),
+                        )
+                        .fill(CARD)
+                        .corner_radius(6),
+                    )
+                    .clicked()
+                {
+                    self.ctrl(api::Req::Devices);
+                }
+
+                head(ui, "АККАУНТ");
+                if !self.profile.name.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Подключён: {}", self.profile.name))
+                            .size(12.0)
+                            .color(TXT),
+                    );
+                    ui.add_space(4.0);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Переподключить Spotify")
+                                .size(12.5)
+                                .color(TXT),
+                        )
+                        .fill(CARD)
+                        .corner_radius(6),
+                    )
+                    .on_hover_text(
+                        "Выйти и войти заново. Нужно один раз после обновления, \
+                         чтобы Spotify разрешил создавать плейлисты.",
+                    )
+                    .clicked()
+                {
+                    restart = true;
+                }
 
                 head(ui, "ГЛАВНАЯ СТРАНИЦА");
                 changed |= ui
@@ -3406,6 +4016,16 @@ impl App {
             if old_links != new_links {
                 self.req(api::Req::YearPlaylists(new_links));
             }
+        }
+        if restart {
+            // Перезапуск с чистым токеном: только так Spotify выдаст новое
+            // разрешение на создание плейлистов.
+            self.settings.save();
+            oauth::clear();
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -3803,6 +4423,7 @@ impl App {
                     duration_ms: q.duration_ms,
                     release_year: None,
                     artist_id: None,
+                    explicit: false,
                 })
                 .collect::<Vec<_>>();
             let _ = tx.send(items);
@@ -5716,42 +6337,6 @@ fn brand_icon(size: u32) -> egui::IconData {
     }
 }
 
-/// Домик (кнопка «Главная»): нарисован вручную, чтобы не зависеть от шрифта.
-fn paint_home(p: &egui::Painter, rect: egui::Rect, col: Color32) {
-    let w = rect.width();
-    let st = egui::Stroke::new((w * 0.10).max(1.3), col);
-    let left_y = rect.top() + w * 0.44;
-    let base_y = rect.bottom() - w * 0.06;
-    let left = egui::pos2(rect.left() + w * 0.06, left_y);
-    let right = egui::pos2(rect.right() - w * 0.06, left_y);
-    let apex = egui::pos2(rect.center().x, rect.top() + w * 0.04);
-    p.add(egui::Shape::line(
-        vec![left, apex, right],
-        st,
-    ));
-    p.add(egui::Shape::line(
-        vec![
-            left,
-            egui::pos2(left.x, base_y),
-            egui::pos2(right.x, base_y),
-            right,
-        ],
-        st,
-    ));
-    let dw = w * 0.26;
-    let dh = w * 0.34;
-    let cx = rect.center().x;
-    p.add(egui::Shape::line(
-        vec![
-            egui::pos2(cx - dw / 2.0, base_y),
-            egui::pos2(cx - dw / 2.0, base_y - dh),
-            egui::pos2(cx + dw / 2.0, base_y - dh),
-            egui::pos2(cx + dw / 2.0, base_y),
-        ],
-        st,
-    ));
-}
-
 fn decode_texture(ctx: &egui::Context, url: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
     let img = image::load_from_memory(bytes).ok()?;
     let rgba = img.to_rgba8();
@@ -5815,6 +6400,7 @@ impl eframe::App for App {
             }
         }
         self.pump();
+        self.tick_fade(ctx);
         if std::env::var_os("SPOTYLITE_MINI").is_some() && !self.mini_open {
             self.toggle_mini();
         }
@@ -5833,6 +6419,9 @@ impl eframe::App for App {
             Screen::SoloistKey => self.soloist_key_ui(ctx),
             Screen::Main => self.main_ui(ctx),
         }
+        if self.screen == Screen::Main {
+            self.playlist_dialog(ctx);
+        }
         if self.screen == Screen::Main && self.mini_open {
             self.mini_player(ctx);
         }
@@ -5846,10 +6435,19 @@ impl eframe::App for App {
                 // Опрос — главный расход квоты Spotify. Пока окно в фокусе,
                 // спрашиваем часто (позицию и трек); в фоне — редко, а когда
                 // окно свёрнуто, не спрашиваем вовсе.
+                let fade_ms = (self.settings.fade.clamp(0.0, 12.0) * 1000.0) as u32;
+                let near_end = fade_ms > 0
+                    && self.playback_ours
+                    && self.playing
+                    && self.dur > 0
+                    && self.dur.saturating_sub(self.pos) < fade_ms + 2500;
                 let interval = if self.fast_poll {
                     Duration::from_millis(1200)
                 } else if !focused {
                     Duration::from_secs(12)
+                } else if near_end {
+                    // Плавный переход: смену трека надо заметить быстро.
+                    Duration::from_millis(600)
                 } else if self.dj && self.playing {
                     // DJ проговаривает вставки между треками — их надо успеть поймать.
                     Duration::from_millis(1500)

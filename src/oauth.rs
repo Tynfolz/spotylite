@@ -16,7 +16,7 @@ pub const PORT: u16 = 8888;
 const SCOPES: &str = "streaming user-read-private user-read-email \
 playlist-read-private playlist-read-collaborative user-library-read \
 user-library-modify user-modify-playback-state user-read-playback-state \
-user-read-currently-playing";
+user-read-currently-playing playlist-modify-private playlist-modify-public";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Tokens {

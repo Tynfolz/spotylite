@@ -42,6 +42,9 @@ pub struct Track {
     /// id первого исполнителя — чтобы открыть его страницу по клику.
     #[serde(default)]
     pub artist_id: Option<String>,
+    /// Трек помечен как «18+» (в Spotify — explicit).
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 /// Релиз исполнителя (альбом, сингл, сборник) в его дискографии.
@@ -176,6 +179,13 @@ pub enum Req {
     Profile,
     Image(String),
     ToggleLike(String, bool),
+    /// Создать плейлист в аккаунте `user`.
+    CreatePlaylist {
+        user: String,
+        name: String,
+        desc: String,
+        public: bool,
+    },
 
     // управление воспроизведением
     Devices,
@@ -242,6 +252,8 @@ pub enum Evt {
     Recent(Vec<Track>),
     /// Похожий трек поставлен в очередь (для подсказки в интерфейсе).
     Queued(Track),
+    /// Плейлист создан — интерфейс сразу добавляет его в список.
+    PlaylistCreated(Playlist),
 }
 
 fn track_from(v: &serde_json::Value) -> Option<Track> {
@@ -300,6 +312,7 @@ fn track_from(v: &serde_json::Value) -> Option<Track> {
             .and_then(|d| d.get(..4))
             .and_then(|y| y.parse::<u16>().ok()),
         artist_id,
+        explicit: v.get("explicit").and_then(|x| x.as_bool()).unwrap_or(false),
     })
 }
 
@@ -558,6 +571,7 @@ fn soloist_item_track(item: &serde_json::Value) -> Option<Track> {
             .unwrap_or(0) as u32,
         release_year: None,
         artist_id,
+        explicit: false,
     })
 }
 
@@ -2028,6 +2042,65 @@ pub fn spawn(
                     api.put_or_delete(&path, like)
                         .map(|_| Some(Evt::Likes(vec![(done, like)])))
                         .unwrap_or_else(|e| Some(Evt::Error(e)))
+                }
+                Req::CreatePlaylist {
+                    user,
+                    name,
+                    desc,
+                    public,
+                } => {
+                    if user.is_empty() {
+                        Some(Evt::Error(
+                            "Профиль Spotify ещё не загрузился — попробуй через секунду.".into(),
+                        ))
+                    } else {
+                        let body = serde_json::json!({
+                            "name": name,
+                            "description": desc,
+                            "public": public,
+                        });
+                        let path = format!("/users/{}/playlists", urlencoding::encode(&user));
+                        match api.request(reqwest::Method::POST, &path, Some(&body), None) {
+                            Ok(Some(v)) => {
+                                // Кэш списка устарел: без этого новый плейлист
+                                // не появился бы до перезапуска.
+                                let _ = std::fs::remove_file(cache_path("playlists"));
+                                Some(Evt::PlaylistCreated(Playlist {
+                                    id: v
+                                        .get("id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    name: v
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    image: v
+                                        .pointer("/images/0/url")
+                                        .and_then(|x| x.as_str())
+                                        .map(String::from),
+                                    total: 0,
+                                }))
+                            }
+                            Ok(None) => Some(Evt::Error(
+                                "Spotify не вернул созданный плейлист.".into(),
+                            )),
+                            Err(e) => {
+                                let msg = if e.contains("Insufficient client scope")
+                                    || e.to_lowercase().contains("scope")
+                                {
+                                    "Spotify не разрешил создать плейлист: аккаунт подключён \
+                                     без нужного права. Открой Настройки → Аккаунт → \
+                                     «Переподключить Spotify» и войди заново."
+                                        .to_string()
+                                } else {
+                                    e
+                                };
+                                Some(Evt::Error(msg))
+                            }
+                        }
+                    }
                 }
 
                 Req::Devices => api

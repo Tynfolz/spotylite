@@ -19,6 +19,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 env_logger = "0.11"
 rustfft = "6"
 wasapi = "0.28"
+# Громкость сессии Soloist — для плавных переходов между треками.
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com"] }
 
 [profile.release]
 opt-level = 2
