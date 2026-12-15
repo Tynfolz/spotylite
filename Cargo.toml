@@ -1,0 +1,27 @@
+[package]
+name = "spotylite"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.32"
+egui = "0.32"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+tiny_http = "0.12"
+webbrowser = "1"
+urlencoding = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+env_logger = "0.11"
+rustfft = "6"
+wasapi = "0.28"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+panic = "abort"

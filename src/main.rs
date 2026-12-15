@@ -1,0 +1,5189 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod net;
+mod oauth;
+mod player;
+mod visualizer;
+
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Vec2,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ---------- палитра ----------
+const BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
+const SIDEBAR: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x11);
+const CARD: Color32 = Color32::from_rgb(0x17, 0x1b, 0x22);
+const CARD_HOVER: Color32 = Color32::from_rgb(0x22, 0x28, 0x31);
+const TXT: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf5);
+const MUT: Color32 = Color32::from_rgb(0x93, 0x9d, 0xab);
+const ACCENT: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54);
+
+/// Сколько обложек держим в видеопамяти. Каждая — 64…640 px в RGBA;
+/// 240 штук в худшем случае ≈ 60–90 МБ, обычно заметно меньше.
+const MAX_TEXTURES: usize = 240;
+
+#[derive(Clone, PartialEq)]
+enum View {
+    Home,
+    Search,
+    Liked,
+    Playlist(String, String),
+    /// Страница исполнителя: id (может быть пустым) и имя.
+    Artist(String, String),
+    /// Релиз: id (пустой — локальный) и название.
+    Album(String, String),
+    /// Страница настроек.
+    Settings,
+}
+
+/// Где в окне показывать часы (выбирается в настройках).
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum ClockPos {
+    /// Справа в верхней панели.
+    TopRight,
+    /// В нижней панели, над названием трека.
+    AboveTrack,
+    /// В нижней панели, слева от громкости (между волной и громкостью).
+    BeforeVolume,
+    /// Над ползунком громкости.
+    AboveVolume,
+    /// Под ползунком громкости.
+    BelowVolume,
+}
+
+impl Default for ClockPos {
+    fn default() -> Self {
+        ClockPos::TopRight
+    }
+}
+
+impl ClockPos {
+    fn label(self) -> &'static str {
+        match self {
+            ClockPos::TopRight => "Справа сверху",
+            ClockPos::AboveTrack => "Снизу над треком",
+            ClockPos::BeforeVolume => "Слева, между строкой и громкостью",
+            ClockPos::AboveVolume => "Сверху над громкостью",
+            ClockPos::BelowVolume => "Снизу от громкости",
+        }
+    }
+
+    fn all() -> [ClockPos; 5] {
+        [
+            ClockPos::TopRight,
+            ClockPos::AboveTrack,
+            ClockPos::BeforeVolume,
+            ClockPos::AboveVolume,
+            ClockPos::BelowVolume,
+        ]
+    }
+}
+
+/// Настройки приложения — хранятся в `%APPDATA%\MoyPleer\settings.json`.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    /// Показывать часы.
+    clock: bool,
+    clock_pos: ClockPos,
+    /// Категории на главной.
+    show_daily: bool,
+    show_years: bool,
+    show_mine: bool,
+    /// Избранные плейлисты в левой панели.
+    show_favorites: bool,
+    /// Только крупные обложки в левой панели.
+    compact_side: bool,
+    /// Размер крупных обложек в узкой панели.
+    cover_sz: f32,
+    /// Ширина левой панели (запоминается после перетаскивания).
+    sidebar_w: f32,
+    /// Ссылки на «Твой топ» из Spotify — по одной на строку.
+    year_links: String,
+    /// id избранных плейлистов.
+    pinned: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            clock: true,
+            clock_pos: ClockPos::TopRight,
+            show_daily: true,
+            show_years: true,
+            show_mine: true,
+            show_favorites: true,
+            compact_side: false,
+            cover_sz: 132.0,
+            sidebar_w: 236.0,
+            year_links: String::new(),
+            pinned: Vec::new(),
+        }
+    }
+}
+
+fn settings_file() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(base).join("MoyPleer").join("settings.json")
+}
+
+/// История прослушивания для вкладки «Недавно». Spotify Web API отдаёт
+/// `/me/player/recently-played` из России 403, поэтому копим её сами.
+fn recent_file() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(base).join("MoyPleer").join("recent.json")
+}
+
+fn load_recent() -> Vec<api::Track> {
+    std::fs::read_to_string(recent_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_recent(list: &[api::Track]) {
+    if let Ok(s) = serde_json::to_string(list) {
+        let _ = std::fs::write(recent_file(), s);
+    }
+}
+
+impl Settings {
+    fn load() -> Self {
+        std::fs::read_to_string(settings_file())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let path = settings_file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+/// Достаёт id плейлистов из ссылок вида `open.spotify.com/playlist/<id>`
+/// или `spotify:playlist:<id>`. Пустые/непонятные строки пропускаем.
+fn year_link_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let raw = if let Some(pos) = line.find("spotify:playlist:") {
+            &line[pos + "spotify:playlist:".len()..]
+        } else if let Some(pos) = line.find("/playlist/") {
+            &line[pos + "/playlist/".len()..]
+        } else {
+            line
+        };
+        let id: String = raw
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if id.len() == 22 && !out.contains(&id) && out.len() < 4 {
+            out.push(id);
+        }
+    }
+    out
+}
+
+#[derive(PartialEq)]
+enum Screen {
+    Login,
+    LoggingIn,
+    SoloistKey,
+    Main,
+}
+
+/// Вкладки правой панели.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelTab {
+    Queue,
+    Recent,
+    Lyrics,
+}
+
+/// Три состояния кнопки перемешивания, как в Spotify:
+/// выкл → обычное → умное (с похожими треками).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShuffleMode {
+    Off,
+    On,
+    Smart,
+}
+
+impl ShuffleMode {
+    fn is_on(self) -> bool {
+        !matches!(self, ShuffleMode::Off)
+    }
+
+    fn is_smart(self) -> bool {
+        matches!(self, ShuffleMode::Smart)
+    }
+}
+
+/// Сортировка списка треков: как в Spotify отдал, либо по полю.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Default,
+    Title,
+    Artist,
+    Album,
+    Duration,
+}
+
+impl SortMode {
+    fn label(self) -> &'static str {
+        match self {
+            SortMode::Default => "По умолчанию",
+            SortMode::Title => "Название",
+            SortMode::Artist => "Исполнитель",
+            SortMode::Album => "Альбом",
+            SortMode::Duration => "Длительность",
+        }
+    }
+
+    fn all() -> [SortMode; 5] {
+        [
+            SortMode::Default,
+            SortMode::Title,
+            SortMode::Artist,
+            SortMode::Album,
+            SortMode::Duration,
+        ]
+    }
+}
+
+struct App {
+    ctx: egui::Context,
+    screen: Screen,
+    err: Option<String>,
+    tokens: Arc<Mutex<oauth::Tokens>>,
+    auth_tx: Sender<Result<oauth::Tokens, String>>,
+    auth_rx: Receiver<Result<oauth::Tokens, String>>,
+
+    api_tx: Option<Sender<api::Req>>,
+    api_rx: Receiver<api::Evt>,
+    img_tx: Option<Sender<api::Req>>,
+    ctrl_tx: Option<Sender<api::Req>>,
+    ctrl_rx: Receiver<api::Evt>,
+    search_tx: Option<Sender<api::Req>>,
+    search_rx: Receiver<api::Evt>,
+    mix_tx: Option<Sender<api::Req>>,
+    mix_rx: Receiver<api::Evt>,
+    pl_tx: Option<Sender<player::Cmd>>,
+    pl_rx: Receiver<player::Evt>,
+
+    /// Открыта правая панель («Очередь», «Недавно», «Текст»).
+    queue_open: bool,
+    /// Какая вкладка открыта в правой панели.
+    panel: PanelTab,
+    queue: Vec<api::Track>,
+    queue_tx: Sender<Vec<api::Track>>,
+    queue_rx: Receiver<Vec<api::Track>>,
+    queue_loading: bool,
+    /// Недавно прослушанные треки (Web API).
+    recent: Vec<api::Track>,
+    recent_loading: bool,
+    /// Текст текущей песни.
+    lyrics: Option<api::Lyrics>,
+    lyrics_loading: bool,
+    /// Последняя подсвеченная строка — чтобы не дёргать прокрутку каждый кадр.
+    lyrics_cur: Option<usize>,
+    /// Текущее смещение прокрутки текста (сглаживается к нужной строке).
+    lyr_scroll: f32,
+    /// Пользователь листает текст сам — авто-прокрутка на паузе.
+    lyr_free: bool,
+    /// Устройства Spotify и открыт ли список выбора устройства.
+    devices: Vec<api::Device>,
+    dev_open: bool,
+
+    key_input: String,
+    device_id: Option<String>,
+    last_poll: Instant,
+    last_dev_poll: Instant,
+    /// Профиль не загрузился (например, 429) — пробуем позже.
+    last_profile_poll: Instant,
+    /// Запрос состояния уже в работе — не копим их в очереди при лимитах Spotify.
+    state_pending: bool,
+    pos_at: Instant,
+    /// Тянут ползунок перемотки — опрос состояния не должен сбивать позицию.
+    seeking: bool,
+    /// После перемотки Spotify отдаёт старую позицию пару секунд — игнорируем.
+    seek_until: Option<Instant>,
+
+    profile: api::Profile,
+    playlists: Vec<api::Playlist>,
+    /// Подборки Spotify для главной (миксы дня и итоги года).
+    home_sections: Vec<api::HomeSection>,
+    /// Пытались ли уже подтянуть настоящие «Миксы дня» в этой сессии.
+    daily_harvested: bool,
+
+    view: View,
+    /// История переходов для кнопки «назад».
+    history: Vec<View>,
+    /// Загруженная страница исполнителя (шапка, топ, релизы).
+    artist: Option<api::Artist>,
+    tracks: Vec<api::Track>,
+    playing_list: Vec<api::Track>,
+
+    search: String,
+    last_query: String,
+    search_due: Option<Instant>,
+    loading: bool,
+
+    now: Option<api::Track>,
+    playing: bool,
+    shuffle: ShuffleMode,
+    sort: SortMode,
+    sort_desc: bool,
+    /// Сейчас играет официальный DJ-плейлист Spotify.
+    dj: bool,
+    /// DJ сейчас говорит (вместо трека — голосовая вставка).
+    dj_talk: bool,
+    /// С какого момента в «item» нет трека — чтобы не мигать на смене трека.
+    dj_talk_at: Option<Instant>,
+    /// Отладочный режим `--fast`: опрашивать Spotify часто даже в фоне.
+    fast_poll: bool,
+    /// Играет именно наше устройство Spotylite (а не телефон/другой компьютер).
+    playback_ours: bool,
+    /// Сколько треков прошло с момента последней «умной» вставки.
+    smart_mark: u32,
+    last_pick: Instant,
+    heard: VecDeque<String>,
+    toast: Option<(String, Instant)>,
+    pos: u32,
+    dur: u32,
+    volume: u8,
+    /// Громкость до нажатия на динамик — чтобы вернуть её после mute.
+    vol_before_mute: u8,
+    /// Пока идёт установка громкости, сервер ещё отдаёт старое значение —
+    /// не даём опросу откатить только что выставленный ползунок.
+    vol_hold: Option<Instant>,
+    liked: HashSet<String>,
+    liked_tracks: Vec<api::Track>,
+    liked_loaded: bool,
+    liked_busy: bool,
+
+    textures: HashMap<String, egui::TextureHandle>,
+    /// Когда обложка последний раз рисовалась — для вытеснения старых.
+    tex_used: HashMap<String, u64>,
+    tex_tick: u64,
+    requested_images: HashSet<String>,
+    /// Сколько раз обложка не скачалась и когда пробовать снова.
+    img_tries: HashMap<String, (u8, Instant)>,
+    /// Живой спектр звука для полосы перемотки.
+    vis: visualizer::Visualizer,
+    settings: Settings,
+    /// Когда настройки изменились — сохраняем чуть позже (при перетаскивании
+    /// края панели не пишем файл на каждый кадр).
+    settings_dirty: Option<Instant>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        style(&cc.egui_ctx);
+        let (auth_tx, auth_rx) = channel();
+        let (_, api_rx) = channel();
+        let (_, ctrl_rx) = channel();
+        let (_, search_rx) = channel();
+        let (_, mix_rx) = channel();
+        let (_, pl_rx) = channel();
+        let (queue_tx, queue_rx) = channel();
+        let tokens = Arc::new(Mutex::new(oauth::Tokens::default()));
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            screen: Screen::Login,
+            err: None,
+            tokens,
+            auth_tx,
+            auth_rx,
+            api_tx: None,
+            api_rx,
+            img_tx: None,
+            ctrl_tx: None,
+            ctrl_rx,
+            search_tx: None,
+            search_rx,
+            mix_tx: None,
+            mix_rx,
+            pl_tx: None,
+            pl_rx,
+            queue_open: false,
+            panel: PanelTab::Queue,
+            queue: Vec::new(),
+            queue_tx,
+            queue_rx,
+            queue_loading: false,
+            recent: load_recent(),
+            recent_loading: false,
+            lyrics: None,
+            lyrics_loading: false,
+            lyrics_cur: None,
+            lyr_scroll: 0.0,
+            lyr_free: false,
+            devices: Vec::new(),
+            dev_open: false,
+            key_input: String::new(),
+            device_id: None,
+            last_poll: Instant::now(),
+            last_dev_poll: Instant::now(),
+            last_profile_poll: Instant::now(),
+            state_pending: false,
+            pos_at: Instant::now(),
+            seeking: false,
+            seek_until: None,
+            profile: Default::default(),
+            playlists: Vec::new(),
+            home_sections: Vec::new(),
+            daily_harvested: false,
+            view: View::Home,
+            history: Vec::new(),
+            artist: None,
+            tracks: Vec::new(),
+            playing_list: Vec::new(),
+            search: String::new(),
+            last_query: String::new(),
+            search_due: None,
+            loading: false,
+            now: None,
+            playing: false,
+            shuffle: ShuffleMode::Off,
+            sort: SortMode::Default,
+            sort_desc: false,
+            dj: false,
+            dj_talk: false,
+            dj_talk_at: None,
+            fast_poll: std::env::args().any(|a| a == "--fast"),
+            playback_ours: false,
+            smart_mark: 0,
+            last_pick: Instant::now(),
+            heard: VecDeque::new(),
+            toast: None,
+            pos: 0,
+            dur: 0,
+            volume: 80,
+            vol_before_mute: 80,
+            vol_hold: None,
+            liked: HashSet::new(),
+            liked_tracks: Vec::new(),
+            liked_loaded: false,
+            liked_busy: false,
+            textures: HashMap::new(),
+            tex_used: HashMap::new(),
+            tex_tick: 0,
+            requested_images: HashSet::new(),
+            img_tries: HashMap::new(),
+            vis: visualizer::Visualizer::start(),
+            settings: Settings::load(),
+            settings_dirty: None,
+        };
+        // автовход, если токен уже есть
+        if let Some(t) = oauth::load() {
+            if oauth::is_fresh(&t) {
+                app.tokens = Arc::new(Mutex::new(t));
+                app.connect();
+            } else {
+                app.screen = Screen::LoggingIn;
+                let tx = app.auth_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(oauth::refresh(&t));
+                });
+            }
+        }
+        // Отладка: `--panel=queue|recent|lyrics` (или SPOTYLITE_PANEL) —
+        // сразу открыть нужную вкладку правой панели.
+        let panel_arg = std::env::args()
+            .find_map(|a| a.strip_prefix("--panel=").map(String::from))
+            .or_else(|| std::env::var("SPOTYLITE_PANEL").ok());
+        match panel_arg.as_deref() {
+            Some("queue") => {
+                app.queue_open = true;
+                app.panel = PanelTab::Queue;
+                app.refresh_queue();
+            }
+            Some("recent") => {
+                app.queue_open = true;
+                app.panel = PanelTab::Recent;
+                app.refresh_recent();
+            }
+            Some("lyrics") => {
+                app.queue_open = true;
+                app.panel = PanelTab::Lyrics;
+            }
+            _ => {}
+        }
+        // Отладка: `--devices` сразу раскрывает список устройств.
+        if std::env::args().any(|a| a == "--devices") {
+            app.dev_open = true;
+            app.ctrl(api::Req::Devices);
+        }
+        app
+    }
+
+    fn connect(&mut self) {
+        // каталог: профиль, плейлисты, поиск, обложки
+        let (req_tx, req_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        self.api_tx = Some(req_tx);
+        self.api_rx = ev_rx;
+        api::spawn(self.tokens.clone(), req_rx, ev_tx.clone(), self.ctx.clone());
+
+        // обложки — отдельный поток, чтобы картинки не тормозили каталог
+        let (img_tx, img_rx) = channel();
+        self.img_tx = Some(img_tx);
+        api::spawn_images(ev_tx, img_rx, self.ctx.clone());
+
+        // управление воспроизведением — отдельный поток, чтобы каталог
+        // (например, загрузка 3000 любимых) не задерживал опрос состояния
+        let (ctrl_tx, ctrl_rx) = channel();
+        let (ctrl_ev_tx, ctrl_ev_rx) = channel();
+        self.ctrl_tx = Some(ctrl_tx);
+        self.ctrl_rx = ctrl_ev_rx;
+        api::spawn(self.tokens.clone(), ctrl_rx, ctrl_ev_tx, self.ctx.clone());
+
+        // поиск — свой поток: он должен отвечать, даже пока грузятся любимые
+        let (search_tx, search_rx) = channel();
+        let (search_ev_tx, search_ev_rx) = channel();
+        self.search_tx = Some(search_tx);
+        self.search_rx = search_ev_rx;
+        api::spawn(self.tokens.clone(), search_rx, search_ev_tx, self.ctx.clone());
+
+        // умный шафл: поиск похожих треков не должен тормозить ни поиск, ни управление
+        let (mix_tx, mix_rx) = channel();
+        let (mix_ev_tx, mix_ev_rx) = channel();
+        self.mix_tx = Some(mix_tx);
+        self.mix_rx = mix_ev_rx;
+        api::spawn(self.tokens.clone(), mix_rx, mix_ev_tx, self.ctx.clone());
+
+        self.req(api::Req::Profile);
+        self.req(api::Req::Playlists);
+        self.req(api::Req::HomeSections(year_link_ids(
+            &self.settings.year_links,
+        )));
+        self.start_soloist();
+    }
+
+    fn start_soloist(&mut self) {
+        if player::load_key().is_none() {
+            self.screen = Screen::SoloistKey;
+            return;
+        }
+        self.spawn_soloist();
+        self.screen = Screen::Main;
+        self.ctrl(api::Req::Devices);
+        self.last_dev_poll = Instant::now();
+    }
+
+    fn spawn_soloist(&mut self) {
+        let (ev_tx, ev_rx) = channel();
+        self.pl_rx = ev_rx;
+        self.pl_tx = Some(player::start(ev_tx, self.ctx.clone()));
+        // После перезапуска Soloist может остаться без активного устройства, и
+        // тогда Spotify не отдаёт состояние — нижняя панель выглядит пустой.
+        // Забираем роль активного, только если её никто не занял.
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            // Soloist поднимается не мгновенно — пробуем несколько раз.
+            // `now --json` может вернуть ошибку, пока устройство не активно,
+            // поэтому при любой неудаче всё равно пробуем activate.
+            for _ in 0..8 {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let active = player::ctl_json(&["now", "--json"])
+                    .ok()
+                    .and_then(|v| v.get("is_active").and_then(|x| x.as_bool()))
+                    .unwrap_or(false);
+                if active {
+                    break;
+                }
+                match player::ctl(&["activate"]) {
+                    Ok(()) => {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let now_active = player::ctl_json(&["now", "--json"])
+                            .ok()
+                            .and_then(|v| v.get("is_active").and_then(|x| x.as_bool()))
+                            .unwrap_or(false);
+                        if now_active {
+                            break;
+                        }
+                    }
+                    Err(e) => eprintln!("[soloist] activate: {e}"),
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn req(&self, r: api::Req) {
+        if let Some(tx) = &self.api_tx {
+            let _ = tx.send(r);
+        }
+    }
+
+    fn ctrl(&self, r: api::Req) {
+        if let Some(tx) = &self.ctrl_tx {
+            let _ = tx.send(r);
+        }
+    }
+
+    fn sreq(&self, r: api::Req) {
+        if let Some(tx) = &self.search_tx {
+            let _ = tx.send(r);
+        }
+    }
+
+    fn mreq(&self, r: api::Req) {
+        if let Some(tx) = &self.mix_tx {
+            let _ = tx.send(r);
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        let mut s = text.into();
+        if s.chars().count() > 52 {
+            s = s.chars().take(51).collect::<String>() + "…";
+        }
+        self.toast = Some((s, Instant::now()));
+    }
+
+    fn want_image(&mut self, url: Option<String>) {
+        if let Some(url) = url {
+            if url.is_empty() || self.requested_images.contains(&url) {
+                return;
+            }
+            if let Some((tries, retry_at)) = self.img_tries.get(&url) {
+                if *tries >= 4 || Instant::now() < *retry_at {
+                    return;
+                }
+            }
+            self.requested_images.insert(url.clone());
+            if let Some(tx) = &self.img_tx {
+                let _ = tx.send(api::Req::Image(url));
+            }
+        }
+    }
+
+    /// Текстура обложки по URL. Отмечает её как недавно использованную,
+    /// чтобы LRU-кэш не выгрузил то, что прямо сейчас на экране.
+    fn tex(&mut self, url: &str) -> Option<&egui::TextureHandle> {
+        if !self.textures.contains_key(url) {
+            return None;
+        }
+        self.tex_tick += 1;
+        let tick = self.tex_tick;
+        self.tex_used.insert(url.to_string(), tick);
+        self.textures.get(url)
+    }
+
+    /// Кладём обложку в кэш; если текстур стало больше лимита — выгружаем
+    /// самые давно не использованные, иначе память растёт без предела.
+    fn store_texture(&mut self, url: String, tex: egui::TextureHandle) {
+        self.tex_tick += 1;
+        let tick = self.tex_tick;
+        self.tex_used.insert(url.clone(), tick);
+        self.textures.insert(url, tex);
+        while self.textures.len() > MAX_TEXTURES {
+            let victim = self
+                .textures
+                .keys()
+                .min_by_key(|k| self.tex_used.get(*k).copied().unwrap_or(0))
+                .cloned();
+            match victim {
+                Some(k) => {
+                    self.textures.remove(&k);
+                    self.tex_used.remove(&k);
+                    // Выгруженную обложку можно будет запросить снова.
+                    self.requested_images.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Перейти на другой экран, запомнив текущий для кнопки «назад».
+    fn navigate(&mut self, v: View) {
+        // Клик по имени исполнителя на его же странице не должен
+        // перезагружать экран и сбрасывать прокрутку.
+        if self.view == v && matches!(v, View::Artist(..) | View::Album(..)) {
+            return;
+        }
+        if self.view != v {
+            self.history.push(self.view.clone());
+            if self.history.len() > 32 {
+                self.history.remove(0);
+            }
+        }
+        self.open_view(v);
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.history.pop() {
+            self.open_view(prev);
+        }
+    }
+
+    /// Открыть экран и запустить загрузку его данных.
+    fn open_view(&mut self, v: View) {
+        self.err = None;
+        self.loading = true;
+        match v {
+            View::Home => {
+                self.view = View::Home;
+                self.artist = None;
+                self.loading = false;
+            }
+            View::Search => {
+                self.view = View::Search;
+                self.artist = None;
+                self.loading = false;
+            }
+            View::Settings => {
+                self.view = View::Settings;
+                self.artist = None;
+                self.loading = false;
+            }
+            View::Liked => {
+                self.view = View::Liked;
+                self.artist = None;
+                if self.liked_loaded {
+                    self.tracks = self.liked_tracks.clone();
+                    self.loading = false;
+                } else {
+                    self.tracks = self.liked_tracks.clone();
+                    if !self.liked_busy {
+                        self.liked_busy = true;
+                        self.liked_tracks.clear();
+                        self.tracks.clear();
+                        self.req(api::Req::Liked);
+                    }
+                }
+            }
+            View::Playlist(id, name) => {
+                self.view = View::Playlist(id.clone(), name);
+                self.artist = None;
+                self.tracks.clear();
+                self.req(api::Req::PlaylistTracks(id));
+            }
+            View::Artist(id, name) => {
+                self.view = View::Artist(id.clone(), name.clone());
+                self.artist = None;
+                self.tracks.clear();
+                self.sreq(api::Req::Artist { id, name });
+            }
+            View::Album(id, name) => {
+                // Для локального релиза (без id) нужно знать исполнителя,
+                // чтобы отфильтровать нужные треки из библиотеки.
+                let artist = self
+                    .artist
+                    .as_ref()
+                    .map(|a| a.name.clone())
+                    .or_else(|| {
+                        self.tracks
+                            .first()
+                            .map(|t| t.artists.split(',').next().unwrap_or("").trim().to_string())
+                    })
+                    .unwrap_or_default();
+                self.view = View::Album(id.clone(), name.clone());
+                self.tracks.clear();
+                self.sreq(api::Req::Album {
+                    id,
+                    name,
+                    artist,
+                });
+            }
+        }
+    }
+
+    /// Ответы для страниц исполнителя и релиза. Событие возвращается
+    /// обратно, если оно относится к другим экранам.
+    fn apply_artist_evt(&mut self, e: api::Evt) -> Option<api::Evt> {
+        match e {
+            api::Evt::Artist(a) => {
+                let same = match &self.view {
+                    View::Artist(id, name) => {
+                        *id == a.id && (!id.is_empty() || name.eq_ignore_ascii_case(&a.name))
+                    }
+                    _ => false,
+                };
+                if same {
+                    self.want_image(a.image.clone());
+                    for al in &a.albums {
+                        self.want_image(al.image.clone());
+                    }
+                    for t in &a.top {
+                        self.want_image(t.image.clone());
+                    }
+                    self.artist = Some(a);
+                    self.loading = false;
+                }
+                None
+            }
+            api::Evt::AlbumTracks(id, list) => {
+                let same = match &self.view {
+                    View::Album(vid, _) => *vid == id,
+                    _ => false,
+                };
+                if same {
+                    for t in &list {
+                        self.want_image(t.image.clone());
+                    }
+                    self.tracks = list;
+                    self.loading = false;
+                }
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    /// Если на главной всё ещё локальные «Миксы дня» (или их нет), просим
+    /// API-поток собрать настоящие подборки через Soloist.
+    fn maybe_harvest_daily(&mut self) {
+        if self.daily_harvested {
+            return;
+        }
+        let Some(dev) = self.device_id.clone() else {
+            return;
+        };
+        // Настоящие Daily Mix доступны только через Soloist: у карточек из
+        // API нет треков (Spotify не отдаёт их список). Поэтому собираем
+        // подборки, если треков ещё нет или показаны локальные заглушки.
+        let needs = self.home_sections.is_empty()
+            || self
+                .home_sections
+                .iter()
+                .filter(|s| s.title == "Плейлисты дня")
+                .any(|s| {
+                    s.items.iter().any(|i| {
+                        i.pl.id.starts_with("local:") || i.tracks.is_empty()
+                    })
+                });
+        if needs {
+            self.daily_harvested = true;
+            self.req(api::Req::RealDaily(dev));
+        }
+    }
+
+    fn pump(&mut self) {
+        while let Ok(items) = self.queue_rx.try_recv() {
+            self.queue = items;
+            self.queue_loading = false;
+        }
+        while let Ok(res) = self.auth_rx.try_recv() {
+            match res {
+                Ok(t) => {
+                    *self.tokens.lock().unwrap() = t;
+                    self.err = None;
+                    self.connect();
+                }
+                Err(e) => {
+                    self.err = Some(e);
+                    self.screen = Screen::Login;
+                }
+            }
+        }
+
+        let mut api_evts = Vec::new();
+        while let Ok(e) = self.api_rx.try_recv() {
+            api_evts.push(e);
+        }
+        for e in api_evts {
+            let Some(e) = self.apply_artist_evt(e) else {
+                continue;
+            };
+            match e {
+                api::Evt::Profile(p) => {
+                    self.want_image(p.image.clone());
+                    self.profile = p;
+                }
+                api::Evt::Playlists(p) => {
+                    for pl in &p {
+                        let img = pl.image.clone();
+                        self.want_image(img);
+                    }
+                    self.playlists = p;
+                }
+                api::Evt::HomeSections(s) => {
+                    for sec in &s {
+                        for it in &sec.items {
+                            self.want_image(it.pl.image.clone());
+                        }
+                    }
+                    self.home_sections = s;
+                    self.maybe_harvest_daily();
+                }
+                api::Evt::Search(q, t) => {
+                    // Ответ на устаревший запрос не должен затирать свежий.
+                    if self.view == View::Search && q == self.last_query {
+                        self.tracks = t;
+                        self.loading = false;
+                    }
+                }
+                api::Evt::Tracks(t) => {
+                    if matches!(self.view, View::Playlist(..)) {
+                        self.tracks = t;
+                    }
+                    self.loading = false;
+                }
+                api::Evt::LikedPage(list, done) => {
+                    for t in &list {
+                        self.liked.insert(t.uri.clone());
+                    }
+                    self.liked_tracks.extend(list.clone());
+                    if matches!(self.view, View::Liked) {
+                        self.tracks.extend(list);
+                    }
+                    if done {
+                        self.liked_loaded = true;
+                        self.liked_busy = false;
+                        self.loading = false;
+                    }
+                }
+                api::Evt::Likes(list) => {
+                    for (id, on) in list {
+                        if on {
+                            self.liked.insert(id.clone());
+                            if !self.liked_tracks.iter().any(|t| t.uri == id) {
+                                if let Some(t) = self.now.as_ref().filter(|t| t.uri == id) {
+                                    self.liked_tracks.insert(0, t.clone());
+                                }
+                            }
+                        } else {
+                            self.liked.remove(&id);
+                            self.liked_tracks.retain(|t| t.uri != id);
+                        }
+                        self.toast(if on {
+                            "Добавлено в любимые"
+                        } else {
+                            "Убрано из любимых"
+                        });
+                    }
+                }
+                api::Evt::Image(url, bytes) => {
+                    if let Some(tex) = decode_texture(&self.ctx, &url, &bytes) {
+                        self.store_texture(url, tex);
+                    }
+                }
+                api::Evt::ImageFailed(url) => {
+                    // Дадим обложке ещё шанс: сеть может вернуться.
+                    self.requested_images.remove(&url);
+                    let e = self.img_tries.entry(url).or_insert((0, Instant::now()));
+                    e.0 = e.0.saturating_add(1);
+                    let wait = Duration::from_secs(15 * e.0 as u64);
+                    e.1 = Instant::now() + wait;
+                }
+                api::Evt::Error(e) => {
+                    self.liked_busy = false;
+                    self.err = Some(e);
+                }
+                _ => {}
+            }
+        }
+
+        let mut ctrl_evts = Vec::new();
+        while let Ok(e) = self.ctrl_rx.try_recv() {
+            ctrl_evts.push(e);
+        }
+        for e in ctrl_evts {
+            match e {
+                api::Evt::Devices(list) => {
+                    // после переименования Spotify может ещё отдавать старое имя
+                    let ours = list
+                        .iter()
+                        .find(|d| d.name == player::DEVICE_NAME)
+                        .or_else(|| list.iter().find(|d| d.name == "MoyPleer"))
+                        .map(|d| d.id.clone());
+                    // Устройство, выбранное вручную, не перебиваем, пока оно в списке.
+                    let listed = self
+                        .device_id
+                        .as_ref()
+                        .map(|id| list.iter().any(|d| &d.id == id))
+                        .unwrap_or(false);
+                    if !listed {
+                        self.device_id = ours;
+                    }
+                    self.devices = list;
+                    // как только устройство появилось — сразу спрашиваем состояние
+                    if self.device_id.is_some() {
+                        self.ctrl(api::Req::PlayerState);
+                    }
+                    self.maybe_harvest_daily();
+                }
+                api::Evt::Player(Some(s)) => {
+                    self.state_pending = false;
+                    self.playing = s.playing;
+                    self.playback_ours =
+                        s.active_device.is_some() && s.active_device == self.device_id;
+                    // Во время речи DJ Spotify иногда отдаёт пустой контекст —
+                    // в этом случае не сбрасываем режим, иначе «говорит» пропадёт.
+                    if !s.context.is_empty() {
+                        self.dj = s.context == api::DJ_CONTEXT;
+                    }
+                    // DJ говорит: звук идёт, а трека в «item» нет.
+                    // Речь бывает короткой (пара секунд), поэтому показываем
+                    // подпись сразу и держим ещё немного после её конца.
+                    let talking = self.dj
+                        && s.playing
+                        && (s.item_kind != "track"
+                            || matches!(s.playing_type.as_str(), "unknown" | "ad"));
+                    if talking {
+                        self.dj_talk = true;
+                        self.dj_talk_at = Some(Instant::now());
+                    } else if let Some(t) = self.dj_talk_at {
+                        if t.elapsed() >= Duration::from_millis(2500) {
+                            self.dj_talk = false;
+                            self.dj_talk_at = None;
+                        }
+                    }
+                    if self.dj {
+                        // DJ сам управляет очередью, перемешивание Spotify там запрещено.
+                        self.shuffle = ShuffleMode::Off;
+                    } else if !self.shuffle.is_smart() {
+                        self.shuffle = if s.shuffle {
+                            ShuffleMode::On
+                        } else {
+                            ShuffleMode::Off
+                        };
+                    }
+                    // Пока тянут ползунок или сразу после перемотки, Spotify
+                    // ещё отдаёт старую позицию — не даём ей отбросить трек назад.
+                    let frozen = self.seeking
+                        || self
+                            .seek_until
+                            .map(|t| Instant::now() < t)
+                            .unwrap_or(false)
+                        || self.dj_talk;
+                    if !frozen {
+                        self.pos = s.progress_ms;
+                        self.pos_at = Instant::now();
+                    }
+                    if s.duration_ms > 0 && !self.dj_talk {
+                        self.dur = s.duration_ms;
+                    }
+                    if let Some(v) = s.volume {
+                        let held = self
+                            .vol_hold
+                            .map(|t| Instant::now() < t)
+                            .unwrap_or(false);
+                        if !held {
+                            self.volume = v;
+                        }
+                    }
+                    if let Some(t) = s.track {
+                        let changed = self.now.as_ref().map(|n| n.uri != t.uri).unwrap_or(true);
+                        if changed {
+                            self.want_image(t.image_big.clone());
+                            self.heard.push_back(t.uri.clone());
+                            while self.heard.len() > 60 {
+                                self.heard.pop_front();
+                            }
+                            self.push_recent(&t);
+                            self.smart_mark = self.smart_mark.saturating_add(1);
+                            self.maybe_smart_pick(&t);
+                            if self.queue_open && self.panel == PanelTab::Queue {
+                                self.refresh_queue();
+                            }
+                        }
+                        self.now = Some(t);
+                    }
+                }
+                api::Evt::Player(None) => {
+                    self.state_pending = false;
+                    self.playing = false;
+                }
+                api::Evt::Error(e) => {
+                    // Ошибка автоматического опроса по дневной квоте — не повод
+                    // показывать баннер: он будет всплывать каждые пару секунд.
+                    let was_poll = self.state_pending;
+                    self.state_pending = false;
+                    // Неудачная загрузка не должна блокировать повторные попытки.
+                    self.liked_busy = false;
+                    self.loading = false;
+                    if was_poll {
+                        // Опрос состояния — фоновая вещь: сетевые сбои и 404
+                        // (устройство неактивно) не должны висеть баннером.
+                        eprintln!("[api] опрос: {e}");
+                    } else if self.err.as_deref() != Some(e.as_str()) {
+                        self.err = Some(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut search_evts = Vec::new();
+        while let Ok(e) = self.search_rx.try_recv() {
+            search_evts.push(e);
+        }
+        for e in search_evts {
+            let Some(e) = self.apply_artist_evt(e) else {
+                continue;
+            };
+            match e {
+                api::Evt::Search(q, t) => {
+                    if self.view == View::Search && q == self.last_query {
+                        self.tracks = t;
+                        self.loading = false;
+                    }
+                }
+                api::Evt::Error(e) => {
+                    self.loading = false;
+                    self.err = Some(e);
+                }
+                _ => {}
+            }
+        }
+
+        // Умный шафл: похожие треки приходят из отдельного потока.
+        let mut mix_evts = Vec::new();
+        while let Ok(e) = self.mix_rx.try_recv() {
+            mix_evts.push(e);
+        }
+        for e in mix_evts {
+            match e {
+                api::Evt::Queued(t) => {
+                    self.heard.push_back(t.uri.clone());
+                    self.toast(format!("В очередь: {} — {}", t.name, t.artists));
+                }
+                api::Evt::Lyrics(l) => {
+                    self.lyrics_loading = false;
+                    let cur = self
+                        .now
+                        .as_ref()
+                        .map(|t| t.uri.clone())
+                        .unwrap_or_default();
+                    if l.uri == cur || !l.lines.is_empty() {
+                        self.lyrics_cur = None;
+                        self.lyr_scroll = 0.0;
+                        self.lyr_free = false;
+                        self.lyrics = Some(l);
+                    }
+                }
+                api::Evt::Recent(list) => {
+                    self.recent_loading = false;
+                    self.recent = list;
+                }
+                // Ошибки умного шафла не должны перекрывать плеер — только в лог.
+                api::Evt::Error(e) => {
+                    self.lyrics_loading = false;
+                    self.recent_loading = false;
+                    eprintln!("[smart] {e}");
+                }
+                _ => {}
+            }
+        }
+
+        let mut pl_evts = Vec::new();
+        while let Ok(e) = self.pl_rx.try_recv() {
+            pl_evts.push(e);
+        }
+        for e in pl_evts {
+            match e {
+                player::Evt::Started => self.err = None,
+                player::Evt::NeedKey => {
+                    self.screen = Screen::SoloistKey;
+                }
+                player::Evt::Error(e) => {
+                    self.err = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Умное перемешивание: раз в несколько треков подмешиваем в очередь
+    /// похожий трек — по жанру исполнителя или другую песню того же автора.
+    fn maybe_smart_pick(&mut self, t: &api::Track) {
+        if !self.shuffle.is_smart() || self.dj || !self.playback_ours {
+            return;
+        }
+        if self.smart_mark < 3 || self.last_pick.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        let Some(device) = self.device_id.clone() else {
+            return;
+        };
+        let artist = t
+            .artists
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if artist.is_empty() {
+            return;
+        }
+        self.smart_mark = 0;
+        self.last_pick = Instant::now();
+        self.mreq(api::Req::Similar {
+            device,
+            artist,
+            current: t.uri.clone(),
+            heard: self.heard.iter().cloned().collect(),
+        });
+    }
+
+    fn start_dj(&mut self) {
+        if self.dj {
+            self.toast("DJ уже играет");
+            return;
+        }
+        let Some(device) = self.cmd_device() else {
+            return;
+        };
+        self.shuffle = ShuffleMode::Off;
+        self.smart_mark = 0;
+        self.dj = true;
+        self.ctrl(api::Req::Dj(device));
+        self.poll_soon();
+        self.toast("DJ включён — Spotify подбирает треки сам");
+    }
+
+    /// Треки текущего списка в выбранном порядке.
+    /// Исходный `tracks` не меняем: «По умолчанию» всегда возвращает порядок Spotify.
+    fn sorted_list(&self) -> Vec<api::Track> {
+        let mut list = self.tracks.clone();
+        if self.sort == SortMode::Default {
+            return list;
+        }
+        if self.sort == SortMode::Duration {
+            list.sort_by_key(|t| t.duration_ms);
+        } else {
+            let field = |t: &api::Track| match self.sort {
+                SortMode::Title => t.name.to_lowercase(),
+                SortMode::Artist => t.artists.to_lowercase(),
+                SortMode::Album => t.album.to_lowercase(),
+                _ => String::new(),
+            };
+            list.sort_by(|a, b| {
+                field(a)
+                    .cmp(&field(b))
+                    // при равных значениях — по названию, чтобы порядок был предсказуем
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        if self.sort_desc {
+            list.reverse();
+        }
+        list
+    }
+
+    fn play_from(&mut self, list: Vec<api::Track>, index: usize) {
+        if list.is_empty() {
+            return;
+        }
+        let Some(device) = self.device_id.clone() else {
+            self.err = Some(
+                "Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite»".into(),
+            );
+            return;
+        };
+        self.dj = false;
+        self.smart_mark = 0;
+        let t = list[index].clone();
+        self.dur = t.duration_ms;
+        self.want_image(t.image_big.clone());
+        self.now = Some(t.clone());
+        self.pos = 0;
+        self.pos_at = Instant::now();
+        self.playing = true;
+        self.playing_list = list.clone();
+
+        // Для плейлиста и «Любимых» играем контекст целиком — так работают
+        // автопереход и следующая/предыдущая без ограничения в 100 треков.
+        // Но если список отсортирован вручную, порядок задаём явным набором
+        // URI, иначе «дальше» пошло бы в исходном порядке Spotify.
+        let context = if self.sort == SortMode::Default {
+            match &self.view {
+                // «local» — наши собственные подборки: у них нет адреса в
+                // Spotify, поэтому играем явным списком треков.
+                View::Playlist(id, _) if id != "local" => {
+                    Some(format!("spotify:playlist:{id}"))
+                }
+                // Контекст исполнителя/релиза — чтобы играли все треки и
+                // автопереход работал. Локальные (без id) играем списком.
+                View::Artist(id, _) if !id.is_empty() => Some(format!("spotify:artist:{id}")),
+                View::Album(id, _) if !id.is_empty() => Some(format!("spotify:album:{id}")),
+                // Новый адрес `spotify:collection:tracks` Spotify отклоняет (403),
+                // а старый формат коллекции пользователя резолвится в «Liked Songs».
+                View::Liked if !self.profile.id.is_empty() => {
+                    Some(format!("spotify:user:{}:collection", self.profile.id))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(ctx_uri) = context {
+            self.ctrl(api::Req::Play {
+                device: device.clone(),
+                uris: None,
+                context: Some(ctx_uri),
+                offset_pos: None,
+                offset_uri: Some(t.uri),
+            });
+            if self.shuffle.is_on() {
+                self.ctrl(api::Req::Shuffle(device, true));
+            } else {
+                self.ctrl(api::Req::Shuffle(device, false));
+            }
+            self.poll_soon();
+            return;
+        }
+        // Поиск и прочие списки — обычный набор URI (до 100 за раз).
+        let all: Vec<String> = list.iter().map(|t| t.uri.clone()).collect();
+        let (uris, offset_pos) = if all.len() <= 100 {
+            (all, Some(index))
+        } else {
+            let end = (index + 100).min(all.len());
+            (all[index..end].to_vec(), Some(0))
+        };
+        self.ctrl(api::Req::Play {
+            device: device.clone(),
+            uris: Some(uris),
+            context: None,
+            offset_pos,
+            offset_uri: None,
+        });
+        if self.shuffle.is_on() {
+            self.ctrl(api::Req::Shuffle(device, true));
+        } else {
+            self.ctrl(api::Req::Shuffle(device, false));
+        }
+        self.poll_soon();
+    }
+
+    // ================= экран входа =================
+    fn login_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.20);
+                    let (brand, _) = ui.allocate_exact_size(Vec2::splat(88.0), Sense::hover());
+                    paint_brand(ui.painter(), brand.shrink(4.0), false);
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("spotylite")
+                            .size(44.0)
+                            .strong()
+                            .color(TXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Нативный клиент Spotify · Rust + Spotify Soloist")
+                            .size(15.0)
+                            .color(MUT),
+                    );
+                    ui.add_space(34.0);
+                    let btn = egui::Button::new(
+                        RichText::new("  Войти через Spotify  ")
+                            .size(17.0)
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(280.0, 48.0));
+                    if ui.add(btn).clicked() {
+                        self.err = None;
+                        self.screen = Screen::LoggingIn;
+                        let tx = self.auth_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(oauth::login());
+                        });
+                    }
+                    ui.add_space(20.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Redirect URI в Spotify Dashboard должен быть: {}",
+                            oauth::REDIRECT
+                        ))
+                        .size(12.0)
+                        .color(MUT),
+                    );
+                    if let Some(e) = &self.err {
+                        ui.add_space(22.0);
+                        ui.label(RichText::new(e).size(13.0).color(Color32::from_rgb(255, 110, 110)));
+                    }
+                });
+            });
+    }
+
+    fn logging_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.3);
+                    ui.spinner();
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("Ждём подтверждения в браузере…")
+                            .size(18.0)
+                            .color(TXT),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Разреши доступ к аккаунту — окно откроется само")
+                            .size(13.0)
+                            .color(MUT),
+                    );
+                    if let Some(e) = &self.err {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new(e).size(13.0).color(Color32::from_rgb(255, 110, 110)));
+                        ui.add_space(12.0);
+                        if ui.button("Попробовать снова").clicked() {
+                            self.err = None;
+                            self.screen = Screen::Login;
+                        }
+                    }
+                });
+            });
+    }
+
+    /// Первый запуск звука: нужен ключ Spotify Soloist с сайта разработчика.
+    fn soloist_key_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.14);
+                    ui.label(RichText::new("Включим звук").size(34.0).strong().color(TXT));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Spotify закрыл старый способ воспроизведения для новых аккаунтов.\n\
+                             Звук теперь идёт через официальный Spotify Soloist — это один раз.",
+                        )
+                        .size(15.0)
+                        .color(MUT),
+                    );
+                    ui.add_space(24.0);
+                    ui.label(
+                        RichText::new("1. Открой страницу и создай ключ (нужен Spotify Premium)")
+                            .size(14.0)
+                            .color(TXT),
+                    );
+                    ui.add_space(8.0);
+                    let b = egui::Button::new(
+                        RichText::new("  Открыть страницу ключа  ")
+                            .size(14.5)
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(260.0, 40.0));
+                    if ui.add(b).clicked() {
+                        let _ = webbrowser::open(player::KEY_PAGE);
+                    }
+                    ui.add_space(22.0);
+                    ui.label(
+                        RichText::new("2. Скопируй ключ и вставь его сюда")
+                            .size(14.0)
+                            .color(TXT),
+                    );
+                    ui.add_space(8.0);
+                    let resp = ui.add_sized(
+                        [440.0, 38.0],
+                        egui::TextEdit::singleline(&mut self.key_input)
+                            .hint_text("API key")
+                            .margin(Vec2::new(10.0, 9.0)),
+                    );
+                    let _ = resp;
+                    ui.add_space(14.0);
+                    let ok = egui::Button::new(
+                        RichText::new("  Сохранить и включить  ")
+                            .size(15.5)
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(260.0, 44.0));
+                    if ui.add(ok).clicked() {
+                        let key = self.key_input.trim().to_string();
+                        if key.len() < 16 {
+                            self.err = Some("Ключ выглядит слишком коротким — скопируй его целиком".into());
+                        } else if let Err(e) = player::save_key(&key) {
+                            self.err = Some(e);
+                        } else {
+                            self.err = None;
+                            self.key_input.clear();
+                            self.spawn_soloist();
+                            self.screen = Screen::Main;
+                            self.ctrl(api::Req::Devices);
+                        }
+                    }
+                    if let Some(e) = &self.err {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(e)
+                                .size(13.0)
+                                .color(Color32::from_rgb(255, 110, 110)),
+                        );
+                    }
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new(
+                            "Ключ хранится только на этом компьютере и никуда не отправляется.",
+                        )
+                        .size(11.5)
+                        .color(MUT),
+                    );
+                });
+            });
+    }
+
+    // ================= основной экран =================
+    fn main_ui(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("player")
+            .exact_height(110.0)
+            .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(18, 12)))
+            .show(ctx, |ui| self.player_bar(ui));
+
+        // Левую панель можно тянуть за правый край: узкая — только обложки,
+        // широкая — обложки с названиями. В узком режиме отступы меньше,
+        // чтобы обложки были крупнее.
+        let compact_side = self.settings.compact_side || self.settings.sidebar_w < 165.0;
+        let margin_x = if compact_side { 6 } else { 14 };
+        let side = egui::SidePanel::left("side")
+            .resizable(true)
+            .default_width(self.settings.sidebar_w.clamp(96.0, 460.0))
+            .width_range(96.0..=460.0)
+            .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(margin_x, 14)))
+            .show(ctx, |ui| self.sidebar(ui));
+        let w = side.response.rect.width();
+        if (w - self.settings.sidebar_w).abs() > 1.0 {
+            self.settings.sidebar_w = w;
+            self.settings_dirty = Some(Instant::now());
+        }
+
+        egui::TopBottomPanel::top("top")
+            .exact_height(62.0)
+            .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(24, 12)))
+            .show(ctx, |ui| self.topbar(ui));
+
+        if self.device_id.is_none() {
+            egui::TopBottomPanel::top("notice")
+                .exact_height(44.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x2a, 0x22, 0x10))
+                        .inner_margin(egui::Margin::symmetric(24, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Звук ещё не подключён. Открой Spotify и выбери устройство «Spotylite» в списке устройств.",
+                            )
+                            .size(12.5)
+                            .color(Color32::from_rgb(0xf0, 0xd0, 0x80)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Проверить").clicked() {
+                                self.ctrl(api::Req::Devices);
+                            }
+                            if ui.small_button("Ключ").clicked() {
+                                self.key_input = player::load_key().unwrap_or_default();
+                                self.screen = Screen::SoloistKey;
+                            }
+                        });
+                    });
+                });
+        }
+
+        if self.queue_open {
+            egui::SidePanel::right("queue")
+                .exact_width(318.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(SIDEBAR)
+                        .inner_margin(egui::Margin::symmetric(14, 14)),
+                )
+                .show(ctx, |ui| self.side_panel(ui));
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::symmetric(24, 14)))
+            .show(ctx, |ui| self.content(ui));
+
+        self.toast_ui(ctx);
+    }
+
+    /// Всплывающая подсказка над нижней панелью (умный шафл, DJ и т.п.).
+    fn toast_ui(&mut self, ctx: &egui::Context) {
+        let Some((msg, at)) = self.toast.clone() else {
+            return;
+        };
+        if at.elapsed() >= Duration::from_secs(6) {
+            self.toast = None;
+            return;
+        }
+        egui::Area::new(egui::Id::new("toast"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-262.0, -114.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x15, 0x22, 0x19))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2e, 0x6b, 0x40)))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("✦ {msg}")).size(12.5).color(ACCENT));
+                    });
+            });
+    }
+
+    fn topbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if !self.history.is_empty() {
+                let back = egui::Button::new(RichText::new("←").size(16.0).color(TXT))
+                    .fill(CARD)
+                    .corner_radius(8)
+                    .min_size(Vec2::new(34.0, 34.0));
+                if ui
+                    .add(back)
+                    .on_hover_text("Назад")
+                    .clicked()
+                {
+                    self.go_back();
+                }
+                ui.add_space(8.0);
+            }
+            ui.add_space(2.0);
+            let clock_here =
+                self.settings.clock && self.settings.clock_pos == ClockPos::TopRight;
+            let reserve = if clock_here { 340.0 } else { 220.0 };
+            let resp = ui.add_sized(
+                [(ui.available_width() - reserve).max(120.0), 36.0],
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Поиск треков…")
+                    .margin(Vec2::new(12.0, 9.0)),
+            );
+            if resp.changed() {
+                // Не дёргаем Spotify на каждую букву — ищем, когда ввод затих.
+                self.search_due = Some(Instant::now());
+            }
+            let enter = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter {
+                self.search_due = None;
+                self.fire_search();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if clock_here {
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::new(128.0, 36.0), Sense::hover());
+                    paint_clock(ui.painter(), r, egui::Align::Max, 17.0, 9.5, false, true);
+                    ui.add_space(10.0);
+                }
+                ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
+            });
+        });
+    }
+
+    fn fire_search(&mut self) {
+        let q = self.search.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        if q == self.last_query && !self.tracks.is_empty() {
+            return;
+        }
+        self.last_query = q.clone();
+        self.navigate(View::Search);
+        self.loading = true;
+        self.tracks.clear();
+        self.err = None;
+        self.sreq(api::Req::Search(q));
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        // Узкая панель — только крупные обложки (без названий).
+        let compact = self.settings.compact_side || self.settings.sidebar_w < 165.0;
+        let mut go: Option<View> = None;
+        let mut pin_toggle: Option<String> = None;
+
+        ui.add_space(2.0);
+        // Логотип кликабелен по всей ширине строки и возвращает на главную.
+        // В узком режиме прячем подпись только тогда, когда она реально не влезает.
+        let (logo_rect, logo) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+        let icon_sz = 34.0;
+        let show_text = !(compact && ui.available_width() < 120.0);
+        let icon_left = if show_text {
+            logo_rect.left()
+        } else {
+            logo_rect.center().x - icon_sz / 2.0
+        };
+        let icon_rect = Rect::from_min_size(
+            egui::pos2(icon_left, logo_rect.center().y - icon_sz / 2.0),
+            Vec2::splat(icon_sz),
+        );
+        paint_brand(ui.painter(), icon_rect, logo.hovered());
+        if show_text {
+            ui.painter().text(
+                egui::pos2(icon_rect.right() + 8.0, logo_rect.center().y),
+                Align2::LEFT_CENTER,
+                "spotylite",
+                FontId::proportional(19.0),
+                if logo.hovered() { TXT } else { ACCENT },
+            );
+        }
+        if logo
+            .on_hover_text("На главную")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            go = Some(View::Home);
+        }
+        ui.add_space(14.0);
+
+        let nav_items = [
+            ("", "Главная", View::Home),
+            ("♥", "Любимые треки", View::Liked),
+            ("⚙", "Настройки", View::Settings),
+        ];
+        for (icon, text, target) in nav_items {
+            let active = self.view == target;
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 38.0),
+                Sense::click(),
+            );
+            let p = ui.painter();
+            if active {
+                p.rect_filled(rect, CornerRadius::same(8), CARD);
+            } else if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x13, 0x16, 0x1c));
+            }
+            let col = if active { TXT } else { MUT };
+            // Домик рисуем сами: подходящего символа нет в шрифте, вместо него был квадрат.
+            let icon_rect = if compact {
+                Rect::from_center_size(rect.center(), Vec2::splat(17.0))
+            } else {
+                Rect::from_center_size(
+                    egui::pos2(rect.left() + 21.0, rect.center().y),
+                    Vec2::splat(17.0),
+                )
+            };
+            if matches!(target, View::Home) {
+                paint_home(p, icon_rect, col);
+            } else if compact {
+                p.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    FontId::proportional(16.0),
+                    col,
+                );
+            } else {
+                p.text(
+                    icon_rect.center(),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    FontId::proportional(15.0),
+                    col,
+                );
+                p.text(
+                    egui::pos2(rect.left() + 40.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    FontId::proportional(14.0),
+                    col,
+                );
+            }
+            if resp.clicked() {
+                go = Some(target);
+            }
+        }
+
+        let playlists = self.playlists.clone();
+        let pinned_ids = self.settings.pinned.clone();
+        let is_pinned = |id: &str| pinned_ids.iter().any(|x| x == id);
+        let favorites: Vec<api::Playlist> = playlists
+            .iter()
+            .filter(|p| is_pinned(&p.id))
+            .cloned()
+            .collect();
+        let show_favs = self.settings.show_favorites;
+        let mut rows: Vec<api::Playlist> = Vec::new();
+        if compact {
+            rows.extend(favorites.iter().cloned());
+            rows.extend(playlists.iter().filter(|p| !is_pinned(&p.id)).cloned());
+        } else {
+            if show_favs {
+                rows.extend(favorites.iter().cloned());
+            }
+            rows.extend(playlists.iter().cloned());
+        }
+
+        ui.add_space(12.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt(if compact { "pl_covers" } else { "pl_scroll" })
+            .show(ui, |ui| {
+                if compact {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    for pl in &rows {
+                        let active = matches!(&self.view, View::Playlist(id, _) if *id == pl.id);
+                        let (open, pin) =
+                            self.side_playlist_row(ui, pl, active, is_pinned(&pl.id), true);
+                        if open {
+                            go = Some(View::Playlist(pl.id.clone(), pl.name.clone()));
+                        }
+                        if pin {
+                            pin_toggle = Some(pl.id.clone());
+                        }
+                    }
+                    return;
+                }
+
+                if show_favs && !favorites.is_empty() {
+                    ui.label(RichText::new("ИЗБРАННОЕ").size(11.0).strong().color(MUT));
+                    ui.add_space(6.0);
+                    for pl in &favorites {
+                        let active = matches!(&self.view, View::Playlist(id, _) if *id == pl.id);
+                        let (open, pin) = self.side_playlist_row(ui, pl, active, true, false);
+                        if open {
+                            go = Some(View::Playlist(pl.id.clone(), pl.name.clone()));
+                        }
+                        if pin {
+                            pin_toggle = Some(pl.id.clone());
+                        }
+                    }
+                    ui.add_space(16.0);
+                }
+                ui.label(RichText::new("ПЛЕЙЛИСТЫ").size(11.0).strong().color(MUT));
+                ui.add_space(6.0);
+                if playlists.is_empty() {
+                    ui.label(RichText::new("Пока пусто").size(12.0).color(MUT));
+                }
+                for pl in &playlists {
+                    let active = matches!(&self.view, View::Playlist(id, _) if *id == pl.id);
+                    let (open, pin) =
+                        self.side_playlist_row(ui, pl, active, is_pinned(&pl.id), false);
+                    if open {
+                        go = Some(View::Playlist(pl.id.clone(), pl.name.clone()));
+                    }
+                    if pin {
+                        pin_toggle = Some(pl.id.clone());
+                    }
+                }
+            });
+
+        if let Some(id) = pin_toggle {
+            if let Some(pos) = self.settings.pinned.iter().position(|x| x == &id) {
+                self.settings.pinned.remove(pos);
+            } else {
+                self.settings.pinned.push(id);
+            }
+            self.settings_dirty = Some(Instant::now());
+        }
+        if let Some(v) = go {
+            self.navigate(v);
+        }
+    }
+
+    /// Плейлист в левой панели. Возвращает (открыть, переключить избранное).
+    fn side_playlist_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        pl: &api::Playlist,
+        active: bool,
+        pinned: bool,
+        compact: bool,
+    ) -> (bool, bool) {
+        self.want_image(pl.image.clone());
+        if compact {
+            // Крупная обложка без подписи — название во всплывающей подсказке.
+            // Размер задаётся в настройках, но не шире самой панели.
+            let inner = ui.available_width();
+            let sz = inner.min(self.settings.cover_sz.clamp(10.0, 220.0));
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(inner, sz + 4.0), Sense::click());
+            let img = Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.top() + sz / 2.0),
+                Vec2::splat(sz),
+            );
+            let radius = (sz * 0.075).clamp(2.0, 10.0);
+            // Звёздочка «в избранное» в правом верхнем углу обложки.
+            let sr = (sz * 0.12).clamp(4.0, 10.0);
+            let sp = egui::pos2(img.right() - sr - 2.0, img.top() + sr + 2.0);
+            let show_star = sz >= 18.0;
+            let hit = Rect::from_center_size(sp, Vec2::splat((sr * 2.0 + 8.0).max(18.0)));
+            let sresp = show_star.then(|| {
+                ui.interact(hit, ui.id().with(("pin", pl.id.as_str())), Sense::click())
+                    .on_hover_text(if pinned {
+                        "Убрать из избранного"
+                    } else {
+                        "Добавить в избранное"
+                    })
+            });
+            let tex_id = pl
+                .image
+                .as_deref()
+                .and_then(|u| self.tex(u))
+                .map(|t| t.id());
+            let p = ui.painter();
+            match tex_id {
+                Some(tex) => {
+                    p.image(tex, img, uv_full(), Color32::WHITE);
+                }
+                None => {
+                    p.rect_filled(img, CornerRadius::same(radius as u8), CARD_HOVER);
+                    let letter: String = pl.name.chars().take(1).collect();
+                    p.text(
+                        img.center(),
+                        Align2::CENTER_CENTER,
+                        letter,
+                        FontId::proportional((sz * 0.42).clamp(6.0, 30.0)),
+                        MUT,
+                    );
+                }
+            }
+            if active {
+                p.rect_stroke(
+                    img,
+                    CornerRadius::same(radius as u8),
+                    Stroke::new((sz * 0.05).clamp(1.0, 2.0), ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                p.rect_stroke(
+                    img,
+                    CornerRadius::same(radius as u8),
+                    Stroke::new(1.0_f32, MUT),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // Звёздочка видна всегда: серая — можно добавить, зелёная — уже в избранном.
+            let star_clicked = sresp.as_ref().is_some_and(|r| r.clicked());
+            if let Some(s) = &sresp {
+                let star_col = if pinned {
+                    ACCENT
+                } else if s.hovered() {
+                    TXT
+                } else {
+                    Color32::from_rgb(0xc9, 0xcd, 0xd4)
+                };
+                p.circle_filled(sp, sr, Color32::from_rgba_unmultiplied(0x0b, 0x0d, 0x11, 205));
+                p.text(
+                    sp,
+                    Align2::CENTER_CENTER,
+                    if pinned { "★" } else { "☆" },
+                    FontId::proportional((sr * 1.45).clamp(6.0, 15.0)),
+                    star_col,
+                );
+            }
+            let resp = resp.on_hover_text(&pl.name);
+            (resp.clicked() && !star_clicked, star_clicked)
+        } else {
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+            let star = Rect::from_center_size(
+                egui::pos2(rect.right() - 16.0, rect.center().y),
+                Vec2::splat(24.0),
+            );
+            let sresp = ui
+                .interact(star, ui.id().with(("pin", pl.id.as_str())), Sense::click())
+                .on_hover_text(if pinned {
+                    "Убрать из избранного"
+                } else {
+                    "Добавить в избранное"
+                });
+            let p = ui.painter();
+            if active || resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(6), CARD);
+            }
+            // мини-обложка плейлиста слева от названия
+            let icon = Rect::from_min_size(
+                egui::pos2(rect.left() + 8.0, rect.center().y - 9.0),
+                Vec2::splat(18.0),
+            );
+            let tex_id = pl
+                .image
+                .as_deref()
+                .and_then(|u| self.tex(u))
+                .map(|t| t.id());
+            match tex_id {
+                Some(tex) => p.image(tex, icon, uv_full(), Color32::WHITE),
+                None => p.rect_filled(icon, CornerRadius::same(4), CARD_HOVER),
+            };
+            let tp = p.with_clip_rect(Rect::from_min_max(
+                egui::pos2(icon.right() + 8.0, rect.top()),
+                egui::pos2(star.left() - 4.0, rect.bottom()),
+            ));
+            tp.text(
+                egui::pos2(icon.right() + 8.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                &pl.name,
+                FontId::proportional(13.5),
+                if active { TXT } else { MUT },
+            );
+            // Звёздочка видна всегда: серая — добавить, зелёная — убрать.
+            if sresp.hovered() && !pinned {
+                p.circle_filled(star.center(), 11.0, CARD_HOVER);
+            }
+            p.text(
+                star.center(),
+                Align2::CENTER_CENTER,
+                if pinned { "★" } else { "☆" },
+                FontId::proportional(14.0),
+                if pinned {
+                    ACCENT
+                } else if sresp.hovered() {
+                    TXT
+                } else {
+                    MUT
+                },
+            );
+            (resp.clicked() && !sresp.clicked(), sresp.clicked())
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        // Страницы исполнителя и релиза рисуют собственную шапку.
+        if matches!(self.view, View::Artist(..)) {
+            self.artist_page(ui);
+            return;
+        }
+        if matches!(self.view, View::Album(..)) {
+            self.album_page(ui);
+            return;
+        }
+        if matches!(self.view, View::Settings) {
+            self.settings_page(ui);
+            return;
+        }
+        let (title, subtitle) = match &self.view {
+            View::Home => ("Главная".to_string(), "Выбери плейлист в списке слева".to_string()),
+            View::Search => (
+                if self.search.trim().is_empty() { "Поиск".into() } else { format!("Поиск: {}", self.search.trim()) },
+                format!("{} результатов", self.tracks.len()),
+            ),
+            View::Liked => ("Любимые треки".to_string(), format!("{} треков", self.tracks.len())),
+            View::Playlist(_, name) => (name.clone(), format!("{} треков", self.tracks.len())),
+            View::Artist(..) | View::Album(..) | View::Settings => {
+                (String::new(), String::new())
+            }
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(26.0).strong().color(TXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.tracks.is_empty() && !matches!(self.view, View::Home) {
+                    let b = egui::Button::new(
+                        RichText::new("▶  Играть всё").size(13.0).strong().color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(130.0, 32.0));
+                    if ui.add(b).clicked() {
+                        let list = self.sorted_list();
+                        self.play_from(list, 0);
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(subtitle).size(12.5).color(MUT));
+            if !matches!(self.view, View::Home) && self.tracks.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if self.sort_desc { "↓" } else { "↑" })
+                                    .size(13.0)
+                                    .color(TXT),
+                            )
+                            .fill(CARD)
+                            .corner_radius(6)
+                            .min_size(Vec2::new(26.0, 22.0)),
+                        )
+                        .on_hover_text(if self.sort_desc {
+                            "По убыванию — нажми для возрастания"
+                        } else {
+                            "По возрастанию — нажми для убывания"
+                        })
+                        .clicked()
+                    {
+                        if self.sort == SortMode::Default {
+                            self.sort = SortMode::Title;
+                        }
+                        self.sort_desc = !self.sort_desc;
+                    }
+                    ui.add_space(4.0);
+                    egui::ComboBox::from_id_salt("sort_mode")
+                        .selected_text(RichText::new(self.sort.label()).size(12.5).color(TXT))
+                        .width(128.0)
+                        .show_ui(ui, |ui| {
+                            for m in SortMode::all() {
+                                if ui.selectable_label(self.sort == m, m.label()).clicked() {
+                                    self.sort = m;
+                                    self.sort_desc = false;
+                                }
+                            }
+                        });
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Сортировка:").size(12.0).color(MUT))
+                        .on_hover_text("Порядок списка; на воспроизведение влияет сразу");
+                });
+            }
+        });
+        ui.add_space(8.0);
+
+        self.err_banner(ui);
+
+        if matches!(self.view, View::Home) {
+            self.home(ui);
+            return;
+        }
+        if self.loading && self.tracks.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.spinner());
+            return;
+        }
+        if self.tracks.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                let msg = if matches!(self.view, View::Search) {
+                    "Ничего не найдено. Попробуй другой запрос."
+                } else {
+                    "Пока пусто"
+                };
+                ui.label(RichText::new(msg).size(15.0).color(MUT));
+            });
+            return;
+        }
+
+        let list = self.sorted_list();
+        let mut clicked: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("tracks")
+            .show_rows(ui, 54.0, list.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                // Рисуем только видимые строки: на 3000+ треках это ещё и
+                // заметно быстрее, и обложки грузятся по мере прокрутки.
+                for i in range {
+                    if self.track_row(ui, i, &list[i]) {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = clicked {
+            let l = self.sorted_list();
+            self.play_from(l, i);
+        }
+    }
+
+    /// Баннер ошибки с крестиком — общий для всех экранов.
+    fn err_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(e) = self.err.clone() else {
+            return;
+        };
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            // Текст ошибки бывает длинным: обрезаем его по ширине панели,
+            // иначе строка растягивает контент и ломает вёрстку ниже
+            // (уезжают лайки и время в списке треков).
+            let w = (ui.available_width() - 42.0).max(120.0);
+            let lbl = ui.add_sized(
+                [w, 20.0],
+                egui::Label::new(
+                    RichText::new(format!("⚠ {e}"))
+                        .size(12.5)
+                        .color(Color32::from_rgb(255, 120, 110)),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            lbl.on_hover_text(e.as_str());
+            if ui.small_button("×").clicked() {
+                clear = true;
+            }
+        });
+        if clear {
+            self.err = None;
+        }
+        ui.add_space(4.0);
+    }
+
+    /// Список треков текущего экрана (виртуализированный).
+    fn track_list(&mut self, ui: &mut egui::Ui) {
+        // У каждого экрана своя позиция прокрутки: иначе, открыв релиз со
+        // страницы исполнителя, список начинается с середины.
+        let salt = match &self.view {
+            View::Playlist(id, _) => format!("tracks-pl-{id}"),
+            View::Album(id, _) => format!("tracks-al-{id}"),
+            View::Liked => "tracks-liked".to_string(),
+            View::Search => "tracks-search".to_string(),
+            _ => "tracks".to_string(),
+        };
+        let list = self.sorted_list();
+        let mut clicked: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt(salt)
+            .show_rows(ui, 54.0, list.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for i in range {
+                    if self.track_row(ui, i, &list[i]) {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = clicked {
+            let l = self.sorted_list();
+            self.play_from(l, i);
+        }
+    }
+
+    /// Страница исполнителя: шапка с фото и слушателями, популярные треки
+    /// и сетка релизов. Треки релизов грузятся только после клика по ним.
+    fn artist_page(&mut self, ui: &mut egui::Ui) {
+        let (id, name) = match &self.view {
+            View::Artist(id, name) => (id.clone(), name.clone()),
+            _ => return,
+        };
+        self.err_banner(ui);
+        let Some(info) = self.artist.clone().filter(|a| a.id == id) else {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Загружаем «{name}»…"))
+                        .size(14.0)
+                        .color(MUT),
+                );
+            });
+            return;
+        };
+        self.want_image(info.image.clone());
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt(("artist", id.clone()))
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (img_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(152.0), Sense::hover());
+                    let tex_id = info
+                        .image
+                        .as_deref()
+                        .and_then(|u| self.tex(u))
+                        .map(|t| t.id());
+                    match tex_id {
+                        Some(tex) => {
+                            ui.painter().image(
+                                tex,
+                                img_rect,
+                                uv_full(),
+                                Color32::WHITE,
+                            );
+                        }
+                        None => {
+                            ui.painter().rect_filled(
+                                img_rect,
+                                CornerRadius::same(10),
+                                CARD_HOVER,
+                            );
+                            let letter: String = info.name.chars().take(1).collect();
+                            ui.painter().text(
+                                img_rect.center(),
+                                Align2::CENTER_CENTER,
+                                letter,
+                                FontId::proportional(56.0),
+                                MUT,
+                            );
+                        }
+                    };
+                    ui.add_space(18.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("ИСПОЛНИТЕЛЬ")
+                                .size(11.0)
+                                .strong()
+                                .color(MUT),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&info.name)
+                                .size(32.0)
+                                .strong()
+                                .color(TXT),
+                        );
+                        ui.add_space(4.0);
+                        if info.followers > 0 {
+                            ui.label(
+                                RichText::new(listeners_text(info.followers))
+                                    .size(12.5)
+                                    .color(MUT),
+                            );
+                        }
+                        if !info.genres.is_empty() {
+                            let genres: Vec<String> = info
+                                .genres
+                                .iter()
+                                .map(|g| {
+                                    let mut c = g.chars();
+                                    match c.next() {
+                                        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                                        None => String::new(),
+                                    }
+                                })
+                                .collect();
+                            ui.label(
+                                RichText::new(genres.join(" · "))
+                                    .size(12.0)
+                                    .color(MUT),
+                            );
+                        }
+                        ui.add_space(12.0);
+                        if !info.top.is_empty() {
+                            let b = egui::Button::new(
+                                RichText::new("▶  Играть")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(16)
+                            .min_size(Vec2::new(112.0, 32.0));
+                            if ui.add(b).clicked() {
+                                self.shuffle = ShuffleMode::Off;
+                                self.play_from(info.top.clone(), 0);
+                            }
+                        }
+                    });
+                });
+
+                if !info.online {
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x2a, 0x22, 0x10))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Spotify не отдаёт каталог из твоего региона — показано то, \
+                                     что есть в твоей библиотеке. Включи VPN только для spotylite \
+                                     (Per-App Proxy в Happ), чтобы видеть фото, всех слушателей и релизы.",
+                                )
+                                .size(11.5)
+                                .color(Color32::from_rgb(0xf0, 0xd0, 0x80)),
+                            );
+                        });
+                }
+
+                if info.top.is_empty() && info.albums.is_empty() {
+                    ui.add_space(18.0);
+                    let msg = if info.online {
+                        "Spotify не отдал треки и релизы этого исполнителя — возможно, \
+                         приложение Spotify ограничивает каталог. Открой его треки из плейлиста \
+                         или поиска."
+                    } else {
+                        "В твоей библиотеке нет треков этого исполнителя."
+                    };
+                    ui.label(RichText::new(msg).size(13.0).color(MUT));
+                }
+
+                if !info.top.is_empty() {
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new("Популярные треки")
+                            .size(16.0)
+                            .strong()
+                            .color(TXT),
+                    );
+                    ui.add_space(4.0);
+                    let top = info.top.clone();
+                    let mut clicked: Option<usize> = None;
+                    for (i, t) in top.iter().enumerate() {
+                        if self.track_row(ui, i, t) {
+                            clicked = Some(i);
+                        }
+                    }
+                    if let Some(i) = clicked {
+                        self.play_from(top, i);
+                    }
+                }
+
+                if !info.albums.is_empty() {
+                    ui.add_space(18.0);
+                    ui.label(
+                        RichText::new("Релизы")
+                            .size(16.0)
+                            .strong()
+                            .color(TXT),
+                    );
+                    ui.add_space(6.0);
+                    let mut picked: Option<(String, String)> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
+                        for al in &info.albums {
+                            if self.album_card(ui, al) {
+                                picked = Some((al.id.clone(), al.name.clone()));
+                            }
+                        }
+                    });
+                    if let Some((aid, aname)) = picked {
+                        self.navigate(View::Album(aid, aname));
+                    }
+                }
+                ui.add_space(20.0);
+            });
+    }
+
+    /// Карточка релиза в сетке исполнителя.
+    fn album_card(&mut self, ui: &mut egui::Ui, al: &api::Album) -> bool {
+        self.want_image(al.image.clone());
+        let w = 132.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 186.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(10), CARD);
+        }
+        let cover = Rect::from_min_size(
+            egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+            Vec2::splat(w - 8.0),
+        );
+        let tex_id = al
+            .image
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        let p = ui.painter();
+        match tex_id {
+            Some(tex) => {
+                p.image(tex, cover, uv_full(), Color32::WHITE);
+            }
+            None => {
+                p.rect_filled(cover, CornerRadius::same(8), CARD_HOVER);
+                let letter: String = al.name.chars().take(1).collect();
+                p.text(
+                    cover.center(),
+                    Align2::CENTER_CENTER,
+                    letter,
+                    FontId::proportional(34.0),
+                    MUT,
+                );
+            }
+        }
+        let mut name: String = al.name.chars().take(18).collect();
+        if al.name.chars().count() > 18 {
+            name.push('…');
+        }
+        p.text(
+            egui::pos2(rect.left() + 6.0, cover.bottom() + 10.0),
+            Align2::LEFT_TOP,
+            name,
+            FontId::proportional(12.5),
+            TXT,
+        );
+        let mut meta = Vec::new();
+        if let Some(y) = al.year {
+            meta.push(y.to_string());
+        }
+        if !al.kind.is_empty() {
+            meta.push(al.kind.clone());
+        }
+        p.text(
+            egui::pos2(rect.left() + 6.0, cover.bottom() + 28.0),
+            Align2::LEFT_TOP,
+            meta.join(" • "),
+            FontId::proportional(10.5),
+            MUT,
+        );
+        let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        clicked
+    }
+
+    /// Страница релиза: обложка, название, исполнитель и треки.
+    /// Треки запрашиваются только при открытии — в списке исполнителя
+    /// их нет.
+    fn album_page(&mut self, ui: &mut egui::Ui) {
+        let (id, name) = match &self.view {
+            View::Album(id, name) => (id.clone(), name.clone()),
+            _ => return,
+        };
+        self.err_banner(ui);
+        let first = self.tracks.first().cloned();
+        if let Some(t) = &first {
+            self.want_image(t.image_big.clone().or_else(|| t.image.clone()));
+        }
+        let mut open_artist: Option<(String, String)> = None;
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let (img_rect, _) = ui.allocate_exact_size(Vec2::splat(120.0), Sense::hover());
+            let cover = first
+                .as_ref()
+                .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()));
+            let tex_id = cover.as_deref().and_then(|u| self.tex(u)).map(|t| t.id());
+            match tex_id {
+                Some(tex) => ui.painter().image(tex, img_rect, uv_full(), Color32::WHITE),
+                None => ui
+                    .painter()
+                    .rect_filled(img_rect, CornerRadius::same(8), CARD_HOVER),
+            };
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new("РЕЛИЗ").size(11.0).strong().color(MUT));
+                ui.add_space(2.0);
+                ui.label(RichText::new(&name).size(26.0).strong().color(TXT));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let mut meta: Vec<String> = Vec::new();
+                    if let Some(t) = &first {
+                        if !t.artists.is_empty() {
+                            let a = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&t.artists).size(12.5).color(MUT),
+                                )
+                                .sense(Sense::click()),
+                            );
+                            if a
+                                .on_hover_text("Открыть исполнителя")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let name = t
+                                    .artists
+                                    .split(',')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                open_artist =
+                                    Some((t.artist_id.clone().unwrap_or_default(), name));
+                            }
+                        }
+                        if let Some(y) = t.release_year {
+                            meta.push(y.to_string());
+                        }
+                    }
+                    meta.push(format!("{} треков", self.tracks.len()));
+                    ui.label(
+                        RichText::new(format!("• {}", meta.join(" • ")))
+                            .size(12.5)
+                            .color(MUT),
+                    );
+                });
+                ui.add_space(10.0);
+                if !self.tracks.is_empty() {
+                    let b = egui::Button::new(
+                        RichText::new("▶  Играть всё")
+                            .size(13.0)
+                            .strong()
+                            .color(Color32::BLACK),
+                    )
+                    .fill(ACCENT)
+                    .corner_radius(16)
+                    .min_size(Vec2::new(130.0, 32.0));
+                    if ui.add(b).clicked() {
+                        self.shuffle = ShuffleMode::Off;
+                        let list = self.sorted_list();
+                        self.play_from(list, 0);
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        if let Some((aid, aname)) = open_artist {
+            if !aname.is_empty() {
+                self.navigate(View::Artist(aid, aname));
+                return;
+            }
+        }
+
+        if self.loading && self.tracks.is_empty() {
+            ui.add_space(26.0);
+            ui.vertical_centered(|ui| ui.spinner());
+            return;
+        }
+        if self.tracks.is_empty() {
+            ui.add_space(26.0);
+            ui.vertical_centered(|ui| {
+                let msg = if id.is_empty() {
+                    "В твоей библиотеке нет треков этого релиза."
+                } else {
+                    "Spotify не отдаёт треки этого релиза из твоего региона. \
+                     Включи VPN только для spotylite — и релиз откроется."
+                };
+                ui.label(RichText::new(msg).size(14.0).color(MUT));
+            });
+            return;
+        }
+        self.track_list(ui);
+    }
+
+    /// Страница настроек: какие разделы видны и где рисовать часы.
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Настройки").size(26.0).strong().color(TXT));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Изменения сохраняются сразу")
+                .size(12.0)
+                .color(MUT),
+        );
+        ui.add_space(14.0);
+
+        let mut s = self.settings.clone();
+        let mut changed = false;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("settings")
+            .show(ui, |ui| {
+                let head = |ui: &mut egui::Ui, t: &str| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(t).size(11.0).strong().color(MUT));
+                    ui.add_space(4.0);
+                };
+
+                head(ui, "ГЛАВНАЯ СТРАНИЦА");
+                changed |= ui
+                    .checkbox(&mut s.show_daily, "Плейлисты дня")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut s.show_years, "Плейлисты года")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut s.show_mine, "Твои плейлисты")
+                    .changed();
+
+                head(ui, "ПЛЕЙЛИСТЫ ГОДА");
+                ui.label(
+                    RichText::new(
+                        "Ссылки на «Твой топ» из Spotify — по одной на строку. \
+                         Название и обложку подтяну сам, треки — при открытии. \
+                         Ссылку берём в Spotify: плейлист → «...» → Поделиться.",
+                    )
+                    .size(11.5)
+                    .color(MUT),
+                );
+                changed |= ui
+                    .add(
+                        egui::TextEdit::multiline(&mut s.year_links)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("https://open.spotify.com/playlist/…"),
+                    )
+                    .changed();
+                if s.year_links.trim().is_empty() {
+                    ui.label(
+                        RichText::new("Пока пусто — соберу подборку из любимых.")
+                            .size(11.0)
+                            .color(MUT),
+                    );
+                }
+
+                head(ui, "ЛЕВАЯ ПАНЕЛЬ");
+                changed |= ui
+                    .checkbox(&mut s.show_favorites, "Избранные плейлисты")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut s.compact_side, "Только крупные обложки")
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut s.cover_sz, 10.0..=220.0)
+                            .text("Размер обложек")
+                            .suffix(" px"),
+                    )
+                    .changed();
+                ui.label(
+                    RichText::new(
+                        "Панель можно тянуть за правый край: в узком виде остаются только обложки.",
+                    )
+                    .size(11.5)
+                    .color(MUT),
+                );
+
+                head(ui, "ЧАСЫ");
+                changed |= ui.checkbox(&mut s.clock, "Показывать часы").changed();
+                ui.add_enabled_ui(s.clock, |ui| {
+                    for p in ClockPos::all() {
+                        changed |= ui
+                            .radio_value(&mut s.clock_pos, p, p.label())
+                            .changed();
+                    }
+                });
+            });
+
+        if changed {
+            let old_links = year_link_ids(&self.settings.year_links);
+            let new_links = year_link_ids(&s.year_links);
+            self.settings = s;
+            self.settings_dirty = Some(Instant::now());
+            if old_links != new_links {
+                self.req(api::Req::YearPlaylists(new_links));
+            }
+        }
+    }
+
+    fn home(&mut self, ui: &mut egui::Ui) {
+        let sections = self.home_sections.clone();
+        let playlists = self.playlists.clone();
+        let s = self.settings.clone();
+        let mut picked: Option<(String, String)> = None;
+        let mut local_pick: Option<(String, String, Vec<api::Track>)> = None;
+        let mut shown_sections = 0usize;
+
+        ui.add_space(6.0);
+        if !self.profile.name.is_empty() {
+            ui.label(
+                RichText::new(format!("Привет, {}!", self.profile.name))
+                    .size(18.0)
+                    .color(TXT),
+            );
+            ui.add_space(10.0);
+        }
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("home")
+            .show(ui, |ui| {
+                for sec in &sections {
+                    if sec.items.is_empty() {
+                        continue;
+                    }
+                    // Категории можно отключить в настройках.
+                    let visible = match sec.title.as_str() {
+                        "Плейлисты дня" => s.show_daily,
+                        "Плейлисты года" => s.show_years,
+                        _ => true,
+                    };
+                    if !visible {
+                        continue;
+                    }
+                    shown_sections += 1;
+                    ui.label(
+                        RichText::new(&sec.title)
+                            .size(15.0)
+                            .strong()
+                            .color(TXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                        for it in &sec.items {
+                            if self.home_card(ui, it) {
+                                if it.tracks.is_empty() {
+                                    picked = Some((it.pl.id.clone(), it.pl.name.clone()));
+                                } else {
+                                    // Настоящий микс Spotify хранит свой id — тогда
+                                    // играем его контекстом; у локальной подборки id нет.
+                                    let view_id = if it.pl.id.starts_with("local:") {
+                                        "local".to_string()
+                                    } else {
+                                        it.pl.id.clone()
+                                    };
+                                    local_pick = Some((
+                                        view_id,
+                                        it.pl.name.clone(),
+                                        it.tracks.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(16.0);
+                }
+
+                if s.show_mine {
+                    ui.label(
+                        RichText::new("Твои плейлисты")
+                            .size(15.0)
+                            .strong()
+                            .color(TXT),
+                    );
+                    ui.add_space(6.0);
+                    for pl in &playlists {
+                        self.want_image(pl.image.clone());
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 56.0),
+                            Sense::click(),
+                        );
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(rect, CornerRadius::same(8), CARD_HOVER);
+                        }
+                        let img = Rect::from_min_size(
+                            egui::pos2(rect.left() + 10.0, rect.center().y - 20.0),
+                            Vec2::splat(40.0),
+                        );
+                        let tex_id = pl
+                            .image
+                            .as_deref()
+                            .and_then(|u| self.tex(u))
+                            .map(|t| t.id());
+                        match tex_id {
+                            Some(tex) => p.image(tex, img, uv_full(), Color32::WHITE),
+                            None => p.rect_filled(img, CornerRadius::same(6), CARD_HOVER),
+                        };
+                        p.text(
+                            egui::pos2(img.right() + 12.0, rect.center().y - 8.0),
+                            Align2::LEFT_CENTER,
+                            &pl.name,
+                            FontId::proportional(14.0),
+                            TXT,
+                        );
+                        p.text(
+                            egui::pos2(img.right() + 12.0, rect.center().y + 10.0),
+                            Align2::LEFT_CENTER,
+                            if pl.total > 0 {
+                                format!("{} треков", pl.total)
+                            } else {
+                                "Плейлист".to_string()
+                            },
+                            FontId::proportional(11.5),
+                            MUT,
+                        );
+                        if resp.clicked() {
+                            picked = Some((pl.id.clone(), pl.name.clone()));
+                        }
+                    }
+                }
+                if shown_sections == 0 && !s.show_mine {
+                    ui.add_space(20.0);
+                    ui.label(
+                        RichText::new(
+                            "Все разделы скрыты. Включи нужные в «Настройках».",
+                        )
+                        .size(14.0)
+                        .color(MUT),
+                    );
+                }
+            });
+
+        if let Some((id, name)) = picked {
+            self.navigate(View::Playlist(id, name));
+        } else if let Some((view_id, name, tracks)) = local_pick {
+            // Треки уже здесь — из кэша/собственной подборки.
+            if self.view != View::Playlist(view_id.clone(), name.clone()) {
+                self.history.push(self.view.clone());
+                if self.history.len() > 32 {
+                    self.history.remove(0);
+                }
+            }
+            self.err = None;
+            self.artist = None;
+            self.view = View::Playlist(view_id, name);
+            self.tracks = tracks;
+            self.loading = false;
+        }
+    }
+
+    /// Карточка подборки Spotify на главной: обложка, название, подпись.
+    fn home_card(&mut self, ui: &mut egui::Ui, it: &api::HomeItem) -> bool {
+        let pl = &it.pl;
+        self.want_image(pl.image.clone());
+        let w = 128.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 166.0), Sense::click());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(10), CARD);
+        }
+        let cover = Rect::from_min_size(
+            egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+            Vec2::splat(w - 8.0),
+        );
+        let tex_id = pl
+            .image
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        match tex_id {
+            Some(tex) => {
+                p.image(tex, cover, uv_full(), Color32::WHITE);
+            }
+            None => {
+                p.rect_filled(cover, CornerRadius::same(8), CARD_HOVER);
+                let letter: String = pl.name.chars().take(1).collect();
+                p.text(
+                    cover.center(),
+                    Align2::CENTER_CENTER,
+                    letter,
+                    FontId::proportional(34.0),
+                    MUT,
+                );
+            }
+        };
+        let max_chars = 17;
+        let mut name: String = pl.name.chars().take(max_chars).collect();
+        if pl.name.chars().count() > max_chars {
+            name.push('…');
+        }
+        p.text(
+            egui::pos2(rect.left() + 6.0, cover.bottom() + 10.0),
+            Align2::LEFT_TOP,
+            name,
+            FontId::proportional(12.5),
+            TXT,
+        );
+        p.text(
+            egui::pos2(rect.left() + 6.0, cover.bottom() + 28.0),
+            Align2::LEFT_TOP,
+            if it.tracks.is_empty() {
+                "Подборка Spotify".to_string()
+            } else {
+                format!("{} треков", pl.total)
+            },
+            FontId::proportional(10.5),
+            MUT,
+        );
+        let clicked = resp.clicked();
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        clicked
+    }
+
+    fn track_row(&mut self, ui: &mut egui::Ui, i: usize, t: &api::Track) -> bool {
+        // обложку просим только для строк, которые реально видны
+        self.want_image(t.image.clone());
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 52.0),
+            Sense::click(),
+        );
+        let cy = rect.center().y;
+        let liked = self.liked.contains(&t.uri);
+        let heart =
+            Rect::from_center_size(egui::pos2(rect.right() - 62.0, cy), Vec2::splat(24.0));
+        let hresp = ui.interact(
+            heart,
+            ui.id().with(("like_row", i, t.uri.as_str())),
+            Sense::click(),
+        );
+        let p = ui.painter();
+        let is_cur = self.now.as_ref().map(|n| n.uri == t.uri).unwrap_or(false);
+        if is_cur {
+            p.rect_filled(rect, CornerRadius::same(8), CARD);
+        } else if resp.hovered() {
+            p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x15, 0x19, 0x1f));
+        }
+        p.text(
+            egui::pos2(rect.left() + 20.0, cy),
+            Align2::CENTER_CENTER,
+            format!("{}", i + 1),
+            FontId::proportional(12.5),
+            MUT,
+        );
+        let img = Rect::from_min_size(egui::pos2(rect.left() + 40.0, cy - 19.0), Vec2::splat(38.0));
+        if let Some(url) = &t.image {
+            if let Some(tex) = self.tex(url) {
+                p.image(tex.id(), img, uv_full(), Color32::WHITE);
+            } else {
+                p.rect_filled(img, CornerRadius::same(5), CARD_HOVER);
+            }
+        } else {
+            p.rect_filled(img, CornerRadius::same(5), CARD_HOVER);
+        }
+        // Текст обрезаем, чтобы длинные названия не заезжали на лайк и время.
+        let tp = p.with_clip_rect(Rect::from_min_max(
+            egui::pos2(img.right() + 12.0, rect.top()),
+            egui::pos2(heart.left() - 8.0, rect.bottom()),
+        ));
+        tp.text(
+            egui::pos2(img.right() + 12.0, cy - 8.0),
+            Align2::LEFT_CENTER,
+            &t.name,
+            FontId::proportional(14.0),
+            if is_cur { ACCENT } else { TXT },
+        );
+        // Имя исполнителя под названием трека кликабельно — открывает
+        // страницу исполнителя (подсказка появляется при наведении).
+        let artist_rect = Rect::from_min_max(
+            egui::pos2(img.right() + 12.0, cy + 1.0),
+            egui::pos2(heart.left() - 8.0, cy + 19.0),
+        );
+        let aresp = ui
+            .interact(
+                artist_rect,
+                ui.id().with(("artist_row", i, t.uri.as_str())),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        tp.text(
+            egui::pos2(img.right() + 12.0, cy + 10.0),
+            Align2::LEFT_CENTER,
+            &t.artists,
+            FontId::proportional(11.5),
+            if aresp.hovered() { TXT } else { MUT },
+        );
+        let hcol = if liked {
+            ACCENT
+        } else if hresp.hovered() {
+            TXT
+        } else {
+            Color32::from_rgb(0x6d, 0x77, 0x84)
+        };
+        p.text(
+            heart.center(),
+            Align2::CENTER_CENTER,
+            "♥",
+            FontId::proportional(16.0),
+            hcol,
+        );
+        p.text(
+            egui::pos2(rect.right() - 12.0, cy),
+            Align2::RIGHT_CENTER,
+            fmt_time(t.duration_ms),
+            FontId::proportional(12.0),
+            MUT,
+        );
+        let over_heart = resp
+            .interact_pointer_pos()
+            .map(|pos| heart.contains(pos))
+            .unwrap_or(false);
+        if aresp.clicked() && !over_heart {
+            let name = t.artists.split(',').next().unwrap_or("").trim().to_string();
+            if !name.is_empty() {
+                self.navigate(View::Artist(
+                    t.artist_id.clone().unwrap_or_default(),
+                    name,
+                ));
+                return false;
+            }
+        }
+        if hresp.clicked() || (resp.clicked() && over_heart) {
+            self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
+            return false;
+        }
+        resp.clicked()
+    }
+
+    fn shown_pos(&self) -> u32 {
+        if self.playing {
+            let extra = self.pos_at.elapsed().as_millis() as u64;
+            let p = self.pos as u64 + extra;
+            let cap = if self.dur > 0 { self.dur as u64 } else { p };
+            p.min(cap) as u32
+        } else {
+            self.pos
+        }
+    }
+
+    fn cmd_device(&mut self) -> Option<String> {
+        if self.device_id.is_none() {
+            self.err = Some(
+                "Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite»".into(),
+            );
+        }
+        self.device_id.clone()
+    }
+
+    /// Запросить состояние плеера сразу после действия пользователя, не дожидаясь
+    /// обычного интервала опроса (он специально редкий, чтобы беречь квоту).
+    fn poll_soon(&mut self) {
+        self.last_poll = Instant::now() - Duration::from_secs(60);
+    }
+
+    /// Запросить очередь у Soloist в фоне (Web API из РФ отдаёт 403).
+    fn refresh_queue(&mut self) {
+        self.queue_loading = true;
+        let tx = self.queue_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let items = player::queue_upcoming(40)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|q| api::Track {
+                    uri: q.uri,
+                    name: q.name,
+                    artists: q.artists,
+                    album: q.album,
+                    image: q.image.clone(),
+                    image_big: q.image,
+                    duration_ms: q.duration_ms,
+                    release_year: None,
+                    artist_id: None,
+                })
+                .collect::<Vec<_>>();
+            let _ = tx.send(items);
+            ctx.request_repaint();
+        });
+    }
+
+    /// «Недавно» — локальная история: Spotify из России список не отдаёт.
+    fn refresh_recent(&mut self) {
+        let mut merged = self.recent.clone();
+        for t in load_recent() {
+            if !merged.iter().any(|m| m.uri == t.uri) {
+                merged.push(t);
+            }
+        }
+        merged.truncate(60);
+        self.recent = merged;
+    }
+
+    /// Запомнить трек в локальной истории.
+    fn push_recent(&mut self, t: &api::Track) {
+        if self.recent.first().map(|r| r.uri == t.uri).unwrap_or(false) {
+            return;
+        }
+        self.recent.retain(|r| r.uri != t.uri);
+        self.recent.insert(0, t.clone());
+        self.recent.truncate(60);
+        save_recent(&self.recent);
+    }
+
+    /// Текст текущей песни с lrclib.net (тянется в фоне, не блокирует плеер).
+    fn refresh_lyrics(&mut self) {
+        let Some(t) = self.now.clone() else {
+            return;
+        };
+        if self.lyrics_loading {
+            return;
+        }
+        if self
+            .lyrics
+            .as_ref()
+            .map(|l| l.uri == t.uri)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        self.lyrics_loading = true;
+        self.mreq(api::Req::Lyrics {
+            uri: t.uri,
+            title: t.name,
+            artist: t.artists,
+            album: t.album,
+            duration_ms: t.duration_ms,
+        });
+    }
+
+    /// Если открыта вкладка «Текст», держим текст в соответствии с текущим треком.
+    fn maybe_lyrics(&mut self) {
+        if !self.queue_open || self.panel != PanelTab::Lyrics || self.lyrics_loading {
+            return;
+        }
+        let Some(t) = self.now.clone() else {
+            return;
+        };
+        let fresh = self
+            .lyrics
+            .as_ref()
+            .map(|l| l.uri == t.uri)
+            .unwrap_or(false);
+        if !fresh {
+            self.refresh_lyrics();
+        }
+    }
+
+    /// Правая панель «Очередь».
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let (title, hint) = match self.panel {
+            PanelTab::Queue => ("Очередь", "Дальше по очереди"),
+            PanelTab::Recent => ("Недавно", "История этого приложения"),
+            PanelTab::Lyrics => ("Текст песни", "Слова текущего трека"),
+        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(19.0).strong().color(TXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Скрыть панель")
+                    .clicked()
+                {
+                    self.queue_open = false;
+                }
+                if ui
+                    .small_button("Обновить")
+                    .on_hover_text("Перечитать список")
+                    .clicked()
+                {
+                    match self.panel {
+                        PanelTab::Queue => self.refresh_queue(),
+                        PanelTab::Recent => self.refresh_recent(),
+                        PanelTab::Lyrics => self.refresh_lyrics(),
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (tab, label) in [
+                (PanelTab::Queue, "Очередь"),
+                (PanelTab::Recent, "Недавно"),
+                (PanelTab::Lyrics, "Текст"),
+            ] {
+                let on = self.panel == tab;
+                let b = egui::Button::new(
+                    RichText::new(label).size(12.0).color(if on {
+                        Color32::from_rgb(0x07, 0x0a, 0x0d)
+                    } else {
+                        MUT
+                    }),
+                )
+                .fill(if on { ACCENT } else { Color32::from_rgb(0x16, 0x1a, 0x20) })
+                .corner_radius(12)
+                .min_size(Vec2::new(0.0, 23.0));
+                if ui.add(b).clicked() && !on {
+                    self.panel = tab;
+                    match tab {
+                        PanelTab::Queue => self.refresh_queue(),
+                        PanelTab::Recent => self.refresh_recent(),
+                        PanelTab::Lyrics => self.refresh_lyrics(),
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new(hint).size(11.5).color(MUT));
+        ui.add_space(8.0);
+
+        match self.panel {
+            PanelTab::Queue => self.queue_list(ui),
+            PanelTab::Recent => self.recent_list(ui),
+            PanelTab::Lyrics => self.lyrics_view(ui),
+        }
+    }
+
+    /// Строка «обложка + название + исполнитель» для панелей.
+    fn panel_track_row(&mut self, ui: &mut egui::Ui, t: &api::Track, clickable: bool) -> bool {
+        let url = t.image.clone();
+        self.want_image(url.clone());
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 46.0),
+            if clickable { Sense::click() } else { Sense::hover() },
+        );
+        if resp.hovered() && clickable {
+            ui.painter()
+                .rect_filled(rect.expand2(Vec2::new(4.0, 0.0)), 6, CARD_HOVER);
+        }
+        let img = Rect::from_min_size(
+            egui::pos2(rect.left(), rect.top() + 4.0),
+            Vec2::splat(38.0),
+        );
+        let tex = url
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        match tex {
+            Some(id) => {
+                ui.painter().image(id, img, uv_full(), Color32::WHITE);
+            }
+            None => {
+                ui.painter()
+                    .rect_filled(img, CornerRadius::same(6), CARD_HOVER);
+            }
+        }
+        let x = img.right() + 9.0;
+        let tp = ui.painter().with_clip_rect(Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(rect.right(), rect.bottom()),
+        ));
+        tp.text(
+            egui::pos2(x, rect.center().y - 9.0),
+            Align2::LEFT_CENTER,
+            &t.name,
+            FontId::proportional(13.0),
+            TXT,
+        );
+        tp.text(
+            egui::pos2(x, rect.center().y + 9.0),
+            Align2::LEFT_CENTER,
+            &t.artists,
+            FontId::proportional(11.5),
+            MUT,
+        );
+        if clickable {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+        } else {
+            false
+        }
+    }
+
+    fn queue_list(&mut self, ui: &mut egui::Ui) {
+        if self.queue_loading && self.queue.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.spinner();
+            });
+            return;
+        }
+        if self.queue.is_empty() {
+            ui.label(RichText::new("Очередь пуста").size(13.0).color(MUT));
+            return;
+        }
+        let items = self.queue.clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("queue_scroll")
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for t in &items {
+                    self.panel_track_row(ui, t, false);
+                }
+            });
+    }
+
+    fn recent_list(&mut self, ui: &mut egui::Ui) {
+        if self.recent_loading && self.recent.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.spinner();
+            });
+            return;
+        }
+        if self.recent.is_empty() {
+            ui.label(
+                RichText::new("Пока пусто: включи что-нибудь, и история начнёт собираться.")
+                    .size(12.5)
+                    .color(MUT),
+            );
+            return;
+        }
+        let items = self.recent.clone();
+        let mut play: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("recent_scroll")
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for t in &items {
+                    if self.panel_track_row(ui, t, true) {
+                        play = Some(t.uri.clone());
+                    }
+                }
+            });
+        if let Some(uri) = play {
+            if let Some(d) = self.device_id.clone() {
+                self.ctrl(api::Req::Play {
+                    device: d,
+                    uris: Some(vec![uri.clone()]),
+                    context: None,
+                    offset_pos: None,
+                    offset_uri: None,
+                });
+                self.poll_soon();
+                self.toast("Играю из недавних");
+            } else {
+                self.err =
+                    Some("Звук ещё не подключён: выбери устройство в правом нижнем углу".into());
+            }
+        }
+    }
+
+    fn lyrics_view(&mut self, ui: &mut egui::Ui) {
+        let now_name = self
+            .now
+            .as_ref()
+            .map(|t| format!("{} — {}", t.name, t.artists))
+            .unwrap_or_else(|| "Ничего не играет".to_string());
+        ui.label(RichText::new(now_name).size(12.0).color(MUT));
+        ui.add_space(8.0);
+
+        if self.lyrics_loading && self.lyrics.is_none() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+                ui.spinner();
+            });
+            return;
+        }
+        let Some(lyr) = self.lyrics.clone() else {
+            ui.label(
+                RichText::new("Нажми «Обновить», чтобы найти текст этой песни.")
+                    .size(12.5)
+                    .color(MUT),
+            );
+            return;
+        };
+        if lyr.lines.is_empty() {
+            ui.label(
+                RichText::new("Текст не найден. Он есть не у всех песен — и не всегда в базе.")
+                    .size(12.5)
+                    .color(MUT),
+            );
+            return;
+        }
+
+        let played = self.shown_pos() as i64;
+        let cur = if lyr.synced {
+            let mut c: Option<usize> = None;
+            for (i, l) in lyr.lines.iter().enumerate() {
+                if l.ms as i64 <= played + 120 {
+                    c = Some(i);
+                } else {
+                    break;
+                }
+            }
+            c
+        } else {
+            None
+        };
+        // Новая строка — снова центрируем её, даже если пользователь листал сам.
+        if self.lyrics_cur != cur {
+            self.lyrics_cur = cur;
+            self.lyr_free = false;
+        }
+        // Плавная прокрутка: смещение не прыгает, а подтягивается к строке.
+        // Читаем позицию текущей строки прямо из разметки (после `show`),
+        // поэтому высоты пустых строк и отступы считаются сами.
+        let mut sa = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .id_salt("lyrics_scroll");
+        if !self.lyr_free {
+            sa = sa.vertical_scroll_offset(self.lyr_scroll);
+        }
+        let mut cur_center: Option<f32> = None;
+        let mut view_center = 0.0;
+        let out = sa.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            view_center = ui.clip_rect().center().y;
+            for (i, l) in lyr.lines.iter().enumerate() {
+                if l.text.trim().is_empty() {
+                    ui.add_space(10.0);
+                    continue;
+                }
+                let on = cur == Some(i);
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 20.0),
+                    Sense::hover(),
+                );
+                if on {
+                    cur_center = Some(rect.center().y);
+                    ui.painter()
+                        .rect_filled(rect, 5, Color32::from_rgb(0x15, 0x22, 0x19));
+                }
+                // Дальние строки приглушены — взгляд держится за текущую.
+                let col = if on {
+                    ACCENT
+                } else if let Some(c) = cur {
+                    let a = match (i as isize - c as isize).unsigned_abs() {
+                        1 => 0.90,
+                        2 => 0.76,
+                        3 => 0.60,
+                        4 => 0.48,
+                        _ => 0.38,
+                    };
+                    TXT.gamma_multiply(a)
+                } else {
+                    TXT
+                };
+                ui.painter().with_clip_rect(rect).text(
+                    egui::pos2(rect.left() + 2.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &l.text,
+                    FontId::proportional(13.5),
+                    col,
+                );
+            }
+        });
+        let shown_off = out.state.offset.y;
+        if std::env::var_os("SPOTYLITE_LYRIC_DEBUG").is_some() {
+            eprintln!(
+                "[lyr] free={} scroll={:.1} off={:.1} cc={:?} vc={:.1} content={:.1} view={:.1} cur={:?}",
+                self.lyr_free,
+                self.lyr_scroll,
+                shown_off,
+                cur_center,
+                view_center,
+                out.content_size.y,
+                out.inner_rect.height(),
+                cur
+            );
+        }
+        // Колесо или перетаскивание ползунка — пользователь листает сам,
+        // авто-прокрутка ждёт следующей строки.
+        let (wheel, ptr_down, over) = ui.input(|i| {
+            (
+                i.raw_scroll_delta.y,
+                i.pointer.any_down(),
+                i.pointer
+                    .hover_pos()
+                    .map(|p| out.inner_rect.contains(p))
+                    .unwrap_or(false),
+            )
+        });
+        if over && (wheel.abs() > 0.0 || (ptr_down && (shown_off - self.lyr_scroll).abs() > 0.5)) {
+            self.lyr_free = true;
+        }
+        if self.lyr_free {
+            self.lyr_scroll = shown_off;
+        } else if let Some(cc) = cur_center {
+            let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+            let target = (self.lyr_scroll + (cc - view_center)).clamp(0.0, max);
+            let dt = ui.input(|i| i.stable_dt.min(0.1));
+            let k = 1.0 - (-dt / 0.18).exp();
+            let d = target - self.lyr_scroll;
+            if d.abs() > 0.4 {
+                self.lyr_scroll += d * k;
+                ui.ctx().request_repaint();
+            } else {
+                self.lyr_scroll = target;
+            }
+        }
+        // Мягкие «шторки» сверху и снизу — строки не обрываются ножом.
+        let e = 24.0_f32.min(out.inner_rect.height() * 0.3);
+        if e > 1.0 {
+            let l = out.inner_rect.left();
+            let r = out.inner_rect.right();
+            let t = out.inner_rect.top();
+            let b = out.inner_rect.bottom();
+            let clear = Color32::from_rgba_unmultiplied(
+                SIDEBAR.r(),
+                SIDEBAR.g(),
+                SIDEBAR.b(),
+                0,
+            );
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(egui::pos2(l, t), SIDEBAR);
+            mesh.colored_vertex(egui::pos2(r, t), SIDEBAR);
+            mesh.colored_vertex(egui::pos2(l, t + e), clear);
+            mesh.colored_vertex(egui::pos2(r, t + e), clear);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(1, 3, 2);
+            mesh.colored_vertex(egui::pos2(l, b - e), clear);
+            mesh.colored_vertex(egui::pos2(r, b - e), clear);
+            mesh.colored_vertex(egui::pos2(l, b), SIDEBAR);
+            mesh.colored_vertex(egui::pos2(r, b), SIDEBAR);
+            mesh.add_triangle(4, 5, 6);
+            mesh.add_triangle(5, 7, 6);
+            ui.painter().add(egui::Shape::mesh(mesh));
+        }
+    }
+
+    fn player_bar(&mut self, ui: &mut egui::Ui) {
+        let height = ui.available_height();
+        let total = ui.available_width();
+        let left_w = 272.0;
+        // Компактный блок громкости: раньше он занимал почти 200 px.
+        let vol_w = 206.0;
+        let clock_pos = if self.settings.clock {
+            Some(self.settings.clock_pos)
+        } else {
+            None
+        };
+        // Если часы стоят между волной и громкостью — оставляем для них место,
+        // чтобы полоса перемотки не заезжала под время.
+        let clock_gap = if clock_pos == Some(ClockPos::BeforeVolume) {
+            104.0
+        } else {
+            0.0
+        };
+        // Блок управления ставим ровно по центру окна (а не по центру
+        // свободного места между блоками) — так кнопки не выглядят сдвинутыми.
+        let center_w = (total - 478.0 - clock_gap).clamp(300.0, 672.0);
+        let center_left = (total - center_w) / 2.0;
+
+        // Резервируем всю полосу одним прямоугольником, а каждый блок получает
+        // собственную фиксированную область. Раньше egui сжимал блоки до ширины
+        // содержимого, из-за чего панель «бегала» при смене трека и громкости.
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(total, height), Sense::hover());
+        let mut artist_click: Option<(String, String)> = None;
+        let left_rect = Rect::from_min_size(bar.min, Vec2::new(left_w, height));
+        let center_rect = Rect::from_min_size(
+            egui::pos2(bar.left() + center_left, bar.top()),
+            Vec2::new(center_w, height),
+        );
+        let vol_rect = Rect::from_min_size(
+            egui::pos2(bar.right() - vol_w, bar.top()),
+            Vec2::new(vol_w, height),
+        );
+        ui.spacing_mut().item_spacing.x = 0.0;
+
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add_space(2.0);
+                let img_size = 56.0;
+                let (img_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(img_size), Sense::hover());
+                let cover_url = self
+                    .now
+                    .as_ref()
+                    .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()));
+                let tex = cover_url
+                    .as_deref()
+                    .and_then(|u| self.tex(u))
+                    .map(|t| t.id());
+                if self.dj_talk {
+                    // Пока DJ говорит, вместо старой обложки — зелёная плитка.
+                    let p = ui.painter();
+                    p.rect_filled(
+                        img_rect,
+                        CornerRadius::same(8),
+                        Color32::from_rgb(0x12, 0x2a, 0x1b),
+                    );
+                    p.text(
+                        img_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "DJ",
+                        FontId::proportional(22.0),
+                        ACCENT,
+                    );
+                } else {
+                    match tex {
+                        Some(tex) => ui
+                            .painter()
+                            .image(tex, img_rect, uv_full(), Color32::WHITE),
+                        None => ui.painter().rect_filled(
+                            img_rect,
+                            CornerRadius::same(8),
+                            CARD_HOVER,
+                        ),
+                    };
+                }
+                ui.add_space(10.0);
+                // Фиксированная ширина текста: короткое или длинное название
+                // не должно двигать сердечко и соседние блоки.
+                let (text_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(150.0, height), Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                    |ui| {
+                        ui.add_space(((height - 34.0) / 2.0).max(0.0));
+                        if self.dj_talk {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Spotify DJ").size(13.5).strong().color(TXT),
+                                )
+                                .truncate(),
+                            );
+                            let t = ui.input(|i| i.time);
+                            let dots = match ((t * 2.5) as i64) % 4 {
+                                0 => "говорит",
+                                1 => "говорит.",
+                                2 => "говорит..",
+                                _ => "говорит...",
+                            };
+                            ui.label(RichText::new(dots).size(11.5).color(ACCENT));
+                        } else if let Some(t) = &self.now {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&t.name).size(13.5).strong().color(TXT),
+                                )
+                                .truncate(),
+                            );
+                            let a = ui.add(
+                                egui::Label::new(
+                                    RichText::new(&t.artists).size(11.5).color(MUT),
+                                )
+                                .truncate()
+                                .sense(Sense::click()),
+                            );
+                            if a
+                                .on_hover_text("Открыть исполнителя")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                artist_click = Some((
+                                    t.artist_id.clone().unwrap_or_default(),
+                                    t.artists
+                                        .split(',')
+                                        .next()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string(),
+                                ));
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Ничего не играет").size(13.0).color(MUT),
+                            );
+                        }
+                    },
+                );
+                // лайк текущего трека — в фиксированной ячейке справа
+                let liked = self
+                    .now
+                    .as_ref()
+                    .map(|t| self.liked.contains(&t.uri))
+                    .unwrap_or(false);
+                let (like_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(26.0, height), Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(like_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                    |ui| {
+                        ui.add_space(((height - 24.0) / 2.0).max(0.0));
+                        // во время речи DJ лайкать нечего — трек «за кадром»
+                        if !self.dj_talk && like_btn(ui, 24.0, liked).clicked() {
+                            if let Some(t) = self.now.clone() {
+                                self.req(api::Req::ToggleLike(t.uri, !liked));
+                            }
+                        }
+                    },
+                );
+            },
+        );
+
+        if let Some((id, name)) = artist_click {
+            if !name.is_empty() {
+                self.navigate(View::Artist(id, name));
+            }
+        }
+
+        // --- центр: управление и «живая» полоса перемотки ---
+        let controls_h = 42.0;
+        let wave_h = 32.0;
+        let gap = 5.0;
+        let block_h = controls_h + gap + wave_h;
+        let center_top = ((height - block_h) / 2.0).max(0.0);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    egui::pos2(center_rect.left(), center_rect.top() + center_top),
+                    Vec2::new(center_w, block_h),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+            |ui| {
+                let (row, _) =
+                    ui.allocate_exact_size(Vec2::new(center_w, controls_h), Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(row)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        // Справа от «плей» иконок больше, чем слева, — сдвигаем
+                        // ряд, чтобы кружок оказался ровно по центру волны.
+                        ui.add_space(((center_w - 280.0) / 2.0).max(0.0) + 42.0);
+                        let sh = icon_btn_state(ui, 30.0, Icon::Shuffle, self.shuffle.is_on());
+                        if self.shuffle.is_smart() {
+                            ui.painter().circle_filled(
+                                egui::pos2(sh.rect.right() - 3.0, sh.rect.top() + 4.0),
+                                2.6,
+                                Color32::from_rgb(0x7d, 0xf0, 0xa8),
+                            );
+                        }
+                        let hint = match self.shuffle {
+                            ShuffleMode::Off => "Перемешивание выключено",
+                            ShuffleMode::On => "Обычное перемешивание",
+                            ShuffleMode::Smart => {
+                                "Умное перемешивание: подмешивает похожие треки"
+                            }
+                        };
+                        if sh.on_hover_text(hint).clicked() {
+                            if self.dj {
+                                self.toast("В режиме DJ Spotify сам управляет очередью");
+                            } else {
+                                let next = match self.shuffle {
+                                    ShuffleMode::Off => ShuffleMode::On,
+                                    ShuffleMode::On => ShuffleMode::Smart,
+                                    ShuffleMode::Smart => ShuffleMode::Off,
+                                };
+                                self.shuffle = next;
+                                self.smart_mark = 0;
+                                // Если сейчас ничего не играет, команду не шлём —
+                                // перемешивание применится при старте трека.
+                                if self.playback_ours {
+                                    if let Some(d) = self.cmd_device() {
+                                        self.ctrl(api::Req::Shuffle(d, next.is_on()));
+                                        self.poll_soon();
+                                    }
+                                }
+                                match next {
+                                    ShuffleMode::Off => {
+                                        self.toast("Перемешивание выключено")
+                                    }
+                                    ShuffleMode::On => self.toast("Обычное перемешивание"),
+                                    ShuffleMode::Smart => self.toast(
+                                        "Умное перемешивание: похожие треки пойдут в очередь",
+                                    ),
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if icon_btn(ui, 32.0, Icon::Prev).clicked() {
+                            if let Some(d) = self.cmd_device() {
+                                self.ctrl(api::Req::Prev(d));
+                                self.poll_soon();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if icon_btn(
+                            ui,
+                            42.0,
+                            if self.playing { Icon::Pause } else { Icon::Play },
+                        )
+                        .clicked()
+                        {
+                            if let Some(d) = self.cmd_device() {
+                                if self.playing {
+                                    self.ctrl(api::Req::Pause(d));
+                                } else {
+                                    self.ctrl(api::Req::Resume(d));
+                                }
+                                self.playing = !self.playing;
+                                self.pos_at = Instant::now();
+                                self.poll_soon();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if icon_btn(ui, 32.0, Icon::Next).clicked() {
+                            if let Some(d) = self.cmd_device() {
+                                self.ctrl(api::Req::Next(d));
+                                self.poll_soon();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        let dj = egui::Button::new(
+                            RichText::new("DJ").size(12.5).strong().color(if self.dj {
+                                Color32::from_rgb(0x07, 0x0a, 0x0d)
+                            } else {
+                                MUT
+                            }),
+                        )
+                        .fill(if self.dj {
+                            ACCENT
+                        } else {
+                            Color32::from_rgb(0x16, 0x1a, 0x20)
+                        })
+                        .corner_radius(13)
+                        .min_size(Vec2::new(38.0, 26.0));
+                        if ui
+                            .add(dj)
+                            .on_hover_text("DJ — Spotify подбирает и миксует треки сам")
+                            .clicked()
+                        {
+                            self.start_dj();
+                        }
+                        ui.add_space(8.0);
+                        let q = icon_btn_state(
+                            ui,
+                            30.0,
+                            Icon::Queue,
+                            self.queue_open && self.panel == PanelTab::Queue,
+                        );
+                        if q
+                            .on_hover_text("Очередь — что будет играть дальше")
+                            .clicked()
+                        {
+                            if self.queue_open && self.panel == PanelTab::Queue {
+                                self.queue_open = false;
+                            } else {
+                                self.queue_open = true;
+                                self.panel = PanelTab::Queue;
+                                self.refresh_queue();
+                            }
+                        }
+                        ui.add_space(6.0);
+                        let ly = icon_btn_state(
+                            ui,
+                            30.0,
+                            Icon::Lyrics,
+                            self.queue_open && self.panel == PanelTab::Lyrics,
+                        );
+                        if ly
+                            .on_hover_text("Текст песни")
+                            .clicked()
+                        {
+                            if self.queue_open && self.panel == PanelTab::Lyrics {
+                                self.queue_open = false;
+                            } else {
+                                self.queue_open = true;
+                                self.panel = PanelTab::Lyrics;
+                                self.refresh_lyrics();
+                            }
+                        }
+                    },
+                );
+                ui.add_space(gap);
+                let (wave_row, _) =
+                    ui.allocate_exact_size(Vec2::new(center_w, wave_h), Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(wave_row)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        let shown = if self.seeking {
+                            self.pos
+                        } else {
+                            self.shown_pos()
+                        };
+                        // во время речи DJ позиция относится к прошлому треку
+                        let (shown_txt, dur_txt) = if self.dj_talk {
+                            (String::new(), String::new())
+                        } else {
+                            (fmt_time(shown), fmt_time(self.dur))
+                        };
+                        // фиксированная ширина подписей: иначе при перемотке
+                        // («9:59» → «10:00») волна прыгает вправо-влево
+                        let (t1, _) =
+                            ui.allocate_exact_size(Vec2::new(38.0, 14.0), Sense::hover());
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(t1)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                            |ui| {
+                                ui.label(RichText::new(shown_txt).size(11.0).color(MUT));
+                            },
+                        );
+                        ui.add_space(8.0);
+                        let wave_w = (center_w - 38.0 * 2.0 - 16.0).max(120.0);
+                        let (wave_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(wave_w, wave_h), Sense::hover());
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(wave_rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| self.waveform(ui),
+                        );
+                        ui.add_space(8.0);
+                        let (t2, _) =
+                            ui.allocate_exact_size(Vec2::new(38.0, 14.0), Sense::hover());
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(t2)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| {
+                                ui.label(RichText::new(dur_txt).size(11.0).color(MUT));
+                            },
+                        );
+                    },
+                );
+            },
+        );
+
+        // --- громкость ---
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(vol_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.add_space(6.0);
+                // Ширина подписи фиксирована, иначе при протяжке «100%» → «5%»
+                // ползунок уезжает из-под курсора.
+                let (pct_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::hover());
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(pct_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!("{}%", self.volume))
+                                .size(10.5)
+                                .color(MUT),
+                        );
+                    },
+                );
+                ui.add_space(4.0);
+                let mut vol = self.volume;
+                if volume_slider(ui, &mut vol) {
+                    self.volume = vol;
+                    self.vol_hold = Some(Instant::now() + Duration::from_secs(2));
+                    if vol > 0 {
+                        self.vol_before_mute = vol;
+                    }
+                    if let Some(d) = self.cmd_device() {
+                        self.ctrl(api::Req::SetVolume(d, vol));
+                    }
+                }
+                ui.add_space(4.0);
+                let level = if self.volume == 0 {
+                    0
+                } else if self.volume < 55 {
+                    1
+                } else {
+                    2
+                };
+                let hint = if self.volume == 0 {
+                    "Включить звук"
+                } else {
+                    "Выключить звук"
+                };
+                if icon_btn(ui, 22.0, Icon::Volume(level))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    let nv = if self.volume == 0 {
+                        self.vol_before_mute.max(15)
+                    } else {
+                        self.vol_before_mute = self.volume;
+                        0
+                    };
+                    self.volume = nv;
+                    self.vol_hold = Some(Instant::now() + Duration::from_secs(2));
+                    if let Some(d) = self.cmd_device() {
+                        self.ctrl(api::Req::SetVolume(d, nv));
+                    }
+                }
+                ui.add_space(6.0);
+                let cur_name = self
+                    .devices
+                    .iter()
+                    .find(|d| Some(d.id.as_str()) == self.device_id.as_deref())
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "не выбрано".to_string());
+                if icon_btn_state(ui, 24.0, Icon::Device, self.dev_open)
+                    .on_hover_text(format!("Слушать на устройстве: {cur_name}"))
+                    .clicked()
+                {
+                    self.dev_open = !self.dev_open;
+                    if self.dev_open {
+                        self.ctrl(api::Req::Devices);
+                    }
+                }
+            },
+        );
+
+        // --- выбор устройства (всплывающая панель) ---
+        if self.dev_open {
+            let mut open = true;
+            let mut chosen: Option<api::Device> = None;
+            let mut reload = false;
+            let area = egui::Area::new(egui::Id::new("device_menu"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -104.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_width(248.0);
+                            ui.label(
+                                RichText::new("Слушать на устройстве").size(11.5).color(MUT),
+                            );
+                            ui.add_space(6.0);
+                            if self.devices.is_empty() {
+                                ui.label(
+                                    RichText::new("Устройства не найдены").size(12.5).color(MUT),
+                                );
+                            }
+                            for d in &self.devices {
+                                let on = self.device_id.as_deref() == Some(d.id.as_str());
+                                let label = format!(
+                                    "{}{}",
+                                    if on { "● " } else { "   " },
+                                    d.name
+                                );
+                                let b = egui::Button::new(
+                                    RichText::new(label).size(13.0).color(if on {
+                                        ACCENT
+                                    } else {
+                                        TXT
+                                    }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(6)
+                                .min_size(Vec2::new(224.0, 26.0));
+                                if ui.add(b).clicked() {
+                                    chosen = Some(d.clone());
+                                }
+                            }
+                            ui.add_space(4.0);
+                            if ui.small_button("Обновить список").clicked() {
+                                reload = true;
+                            }
+                        });
+                });
+            let rect = area.response.rect;
+            if ui.ctx().input(|i| i.pointer.any_pressed()) {
+                let inside = ui
+                    .ctx()
+                    .input(|i| i.pointer.interact_pos())
+                    .map(|p| rect.contains(p))
+                    .unwrap_or(false);
+                if !inside {
+                    open = false;
+                }
+            }
+            if reload {
+                self.ctrl(api::Req::Devices);
+            }
+            if let Some(d) = chosen {
+                self.device_id = Some(d.id.clone());
+                self.ctrl(api::Req::Transfer(d.id.clone()));
+                self.toast(format!("Звук на: {}", d.name));
+                self.poll_soon();
+                open = false;
+            }
+            self.dev_open = open;
+        }
+
+        // --- часы (положение выбирается в настройках) ---
+        if let Some(pos) = clock_pos {
+            let p = ui.painter();
+            match pos {
+                ClockPos::TopRight => {}
+                ClockPos::AboveTrack => {
+                    // Над названием трека, в нижней панели.
+                    let r = Rect::from_min_size(
+                        egui::pos2(bar.left() + 68.0, bar.top() + 2.0),
+                        Vec2::new(left_w - 74.0, 20.0),
+                    );
+                    paint_clock(p, r, egui::Align::Min, 13.0, 11.0, true, true);
+                }
+                ClockPos::BeforeVolume => {
+                    // Слева от громкости, между полосой перемотки и ползунком.
+                    let r = Rect::from_min_size(
+                        egui::pos2(vol_rect.left() - 102.0, bar.top()),
+                        Vec2::new(94.0, height),
+                    );
+                    paint_clock(p, r, egui::Align::Max, 20.0, 9.5, false, true);
+                }
+                ClockPos::AboveVolume => {
+                    let r = Rect::from_min_size(
+                        egui::pos2(vol_rect.left(), bar.top() + 2.0),
+                        Vec2::new(vol_w - 8.0, 30.0),
+                    );
+                    paint_clock(p, r, egui::Align::Max, 14.0, 9.0, false, true);
+                }
+                ClockPos::BelowVolume => {
+                    let r = Rect::from_min_size(
+                        egui::pos2(vol_rect.left(), bar.bottom() - 32.0),
+                        Vec2::new(vol_w - 8.0, 28.0),
+                    );
+                    paint_clock(p, r, egui::Align::Max, 14.0, 9.0, false, true);
+                }
+            }
+        }
+    }
+
+    /// Перемотка в виде «прыгающих» линий: как эквалайзер, который
+    /// танцует в такт музыке. Клик или протяжка по линиям — перемотка.
+    fn waveform(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width().max(120.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click_and_drag());
+        let dur = self.dur.max(1);
+
+        if resp.is_pointer_button_down_on() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let f = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                self.seeking = true;
+                self.pos = (f * dur as f32) as u32;
+                self.pos_at = Instant::now();
+            }
+        }
+        if resp.clicked() || resp.drag_stopped() {
+            self.seeking = false;
+            self.seek_until = Some(Instant::now() + Duration::from_secs(2));
+            self.pos_at = Instant::now();
+            let ms = self.pos;
+            if let Some(d) = self.cmd_device() {
+                self.ctrl(api::Req::Seek(d, ms));
+                self.poll_soon();
+            }
+        }
+
+        let played_ms = if self.seeking { self.pos } else { self.shown_pos() };
+        let frac = (played_ms as f32 / dur as f32).clamp(0.0, 1.0);
+        let t = ui.input(|i| i.time) as f32;
+        let n = ((rect.width() / 5.0) as usize).clamp(28, 160);
+        let step = rect.width() / n as f32;
+        let bw = (step * 0.55).clamp(1.4, 3.0);
+        let max_h = rect.height() - 4.0;
+
+        // «Такт» считаем по позиции трека, а не по времени окна — тогда
+        // удар совпадает с музыкальным временем (≈114 BPM).
+        let secs = played_ms as f32 / 1000.0;
+        let beat = (secs * (114.0 / 60.0)).fract();
+        let kick = if self.playing { (-beat * 7.5).exp() } else { 0.0 };
+        let live = self.vis.live();
+
+        let painter = ui.painter();
+        for i in 0..n {
+            let fi = i as f32 / (n.max(2) - 1) as f32;
+            let x = rect.left() + step * (i as f32 + 0.5);
+            let seed = hash01(i.wrapping_mul(7919).wrapping_add(13) as u32);
+            let phase = seed * std::f32::consts::TAU;
+
+            // разные палочки отвечают за разные звуки: слева бас и бочка,
+            // в середине голос/гитары, справа тарелки и высокие частоты.
+            let bass = (1.0 - fi).powf(1.5);
+            let mid = 1.0 - (fi * 2.0 - 1.0).abs();
+            let treb = fi.powf(1.5);
+            let slow = ((t * 2.1 + phase).sin() * 0.5 + 0.5).powi(2);
+            let med = ((t * 6.7 + phase * 1.9).sin() * 0.5 + 0.5).powi(3);
+            let fast = ((t * 17.0 + phase * 3.3).sin() * 0.5 + 0.5).powi(4);
+
+            let level = if live {
+                // настоящий спектр: палочка берёт свою полосу частот
+                let p = fi * (visualizer::BANDS - 1) as f32;
+                let b0 = p.floor() as usize;
+                let b1 = (b0 + 1).min(visualizer::BANDS - 1);
+                let bf = p - b0 as f32;
+                let v = self.vis.band(b0) * (1.0 - bf) + self.vis.band(b1) * bf;
+                (v * 2.2).min(1.0).powf(0.7)
+            } else if self.playing {
+                let w = bass + mid + treb;
+                (bass * (0.35 + 0.80 * kick) * (0.45 + 0.55 * slow)
+                    + mid * (0.30 + 0.70 * med)
+                    + treb * (0.22 + 0.78 * fast))
+                    / w
+            } else {
+                0.16 + 0.14 * seed
+            };
+            let silhouette = 0.30 + 0.55 * seed;
+            let played = fi <= frac;
+            let h = if live && played {
+                // Сыгранная часть — настоящий спектр прямо сейчас.
+                (max_h * (0.05 + 0.95 * level)).clamp(2.0, max_h)
+            } else if live {
+                // Ещё не сыгранная — «замерший» силуэт, чтобы полоса не пустела.
+                (max_h * silhouette * (0.62 + 0.38 * level)).clamp(3.0, max_h)
+            } else {
+                (max_h * silhouette * (0.32 + 0.95 * level)).clamp(2.5, max_h)
+            };
+            let col = if played {
+                if self.playing {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(0x1d, 0x8c, 0x4a)
+                }
+            } else if resp.hovered() {
+                Color32::from_rgb(0x55, 0x60, 0x6c)
+            } else {
+                Color32::from_rgb(0x40, 0x48, 0x54)
+            };
+            let bar = Rect::from_center_size(egui::pos2(x, rect.center().y), Vec2::new(bw, h));
+            painter.rect_filled(bar, CornerRadius::same(1), col);
+        }
+        // отметка текущей позиции
+        let hx = rect.left() + frac * rect.width();
+        painter.rect_filled(
+            Rect::from_center_size(egui::pos2(hx, rect.center().y), Vec2::new(2.0, rect.height())),
+            CornerRadius::same(1),
+            TXT,
+        );
+        if self.playing || resp.hovered() {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        }
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Pause,
+    Prev,
+    Next,
+    Shuffle,
+    /// Список-очередь: три строки.
+    Queue,
+    /// Текст песни: «Aa».
+    Lyrics,
+    /// Выбор устройства: монитор и телефон.
+    Device,
+    /// Динамик: 0 — выключен, 1 — тихо, 2 — громко.
+    Volume(u8),
+}
+
+/// Псевдослучайное число 0..1 из индекса — стабильный «силуэт» эквалайзера.
+fn hash01(i: u32) -> f32 {
+    let mut x = i.wrapping_mul(2654435761);
+    x ^= x >> 15;
+    x = x.wrapping_mul(2246822519);
+    x ^= x >> 13;
+    (x & 0xffff) as f32 / 65535.0
+}
+
+fn icon_btn(ui: &mut egui::Ui, size: f32, icon: Icon) -> egui::Response {
+    icon_btn_state(ui, size, icon, false)
+}
+
+fn icon_btn_state(
+    ui: &mut egui::Ui,
+    size: f32,
+    icon: Icon,
+    active: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let p = ui.painter();
+    let c = rect.center();
+    let dark = Color32::from_rgb(0x0a, 0x0c, 0x0f);
+    match icon {
+        Icon::Play => {
+            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { ACCENT };
+            p.circle_filled(c, size * 0.5, col);
+            let r = size * 0.19;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - r * 0.55, c.y - r),
+                    egui::pos2(c.x - r * 0.55, c.y + r),
+                    egui::pos2(c.x + r * 0.95, c.y),
+                ],
+                dark,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Pause => {
+            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { ACCENT };
+            p.circle_filled(c, size * 0.5, col);
+            let bw = size * 0.11;
+            let bh = size * 0.32;
+            p.rect_filled(
+                Rect::from_center_size(egui::pos2(c.x - bw * 1.2, c.y), Vec2::new(bw, bh)),
+                CornerRadius::same(1),
+                dark,
+            );
+            p.rect_filled(
+                Rect::from_center_size(egui::pos2(c.x + bw * 1.2, c.y), Vec2::new(bw, bh)),
+                CornerRadius::same(1),
+                dark,
+            );
+        }
+        Icon::Shuffle => {
+            let col = if active {
+                ACCENT
+            } else if resp.hovered() {
+                Color32::WHITE
+            } else {
+                MUT
+            };
+            let r = size * 0.24;
+            let w = Stroke::new(1.8_f32, col);
+            p.line_segment(
+                [
+                    egui::pos2(c.x - r, c.y - r * 0.75),
+                    egui::pos2(c.x + r, c.y + r * 0.75),
+                ],
+                w,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(c.x - r, c.y + r * 0.75),
+                    egui::pos2(c.x + r, c.y - r * 0.75),
+                ],
+                w,
+            );
+            let t = size * 0.09;
+            for yy in [c.y - r * 0.75, c.y + r * 0.75] {
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(c.x + r + t, yy),
+                        egui::pos2(c.x + r - t * 0.4, yy - t),
+                        egui::pos2(c.x + r - t * 0.4, yy + t),
+                    ],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Icon::Queue => {
+            let col = if active {
+                ACCENT
+            } else if resp.hovered() {
+                TXT
+            } else {
+                MUT
+            };
+            let r = size * 0.30;
+            let w = Stroke::new(1.7_f32, col);
+            for (i, y) in [c.y - r * 0.78, c.y, c.y + r * 0.78].iter().enumerate() {
+                let len = if i == 2 { r * 1.15 } else { r * 2.0 };
+                p.line_segment(
+                    [egui::pos2(c.x - r, *y), egui::pos2(c.x - r + len, *y)],
+                    w,
+                );
+            }
+        }
+        Icon::Lyrics => {
+            let col = if active {
+                ACCENT
+            } else if resp.hovered() {
+                TXT
+            } else {
+                MUT
+            };
+            p.text(
+                c,
+                Align2::CENTER_CENTER,
+                "Aa",
+                FontId::proportional(size * 0.52),
+                col,
+            );
+        }
+        Icon::Device => {
+            let col = if active {
+                ACCENT
+            } else if resp.hovered() {
+                TXT
+            } else {
+                MUT
+            };
+            let w = Stroke::new(1.5_f32, col);
+            // монитор
+            let scr = Rect::from_center_size(
+                egui::pos2(c.x - size * 0.09, c.y - size * 0.05),
+                Vec2::new(size * 0.46, size * 0.32),
+            );
+            p.rect_stroke(
+                scr,
+                CornerRadius::same(3),
+                w,
+                egui::StrokeKind::Inside,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(scr.center().x, scr.bottom()),
+                    egui::pos2(scr.center().x, scr.bottom() + size * 0.10),
+                ],
+                w,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(scr.center().x - size * 0.10, scr.bottom() + size * 0.10),
+                    egui::pos2(scr.center().x + size * 0.10, scr.bottom() + size * 0.10),
+                ],
+                w,
+            );
+            // телефон
+            let ph = Rect::from_center_size(
+                egui::pos2(c.x + size * 0.30, c.y + size * 0.13),
+                Vec2::new(size * 0.20, size * 0.38),
+            );
+            p.rect_stroke(
+                ph,
+                CornerRadius::same(3),
+                w,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Volume(level) => {
+            let col = if resp.hovered() { TXT } else { MUT };
+            let bx = c.x - size * 0.34;
+            // корпус динамика
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(bx, c.y - size * 0.12),
+                    egui::pos2(bx + size * 0.14, c.y - size * 0.12),
+                    egui::pos2(bx + size * 0.34, c.y - size * 0.32),
+                    egui::pos2(bx + size * 0.34, c.y + size * 0.32),
+                    egui::pos2(bx + size * 0.14, c.y + size * 0.12),
+                    egui::pos2(bx, c.y + size * 0.12),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            // звуковые дуги
+            let arc = |r: f32| {
+                let mut pts = Vec::new();
+                for k in 0..=12 {
+                    let a = -0.95 + 1.9 * (k as f32 / 12.0);
+                    pts.push(egui::pos2(
+                        bx + size * 0.36 + r * a.cos(),
+                        c.y + r * a.sin(),
+                    ));
+                }
+                pts
+            };
+            if level >= 1 {
+                p.add(egui::Shape::line(
+                    arc(size * 0.22),
+                    Stroke::new(1.3_f32, col),
+                ));
+            }
+            if level >= 2 {
+                p.add(egui::Shape::line(
+                    arc(size * 0.38),
+                    Stroke::new(1.3_f32, col),
+                ));
+            }
+            if level == 0 {
+                let m = size * 0.09;
+                let x0 = c.x + size * 0.26;
+                p.line_segment(
+                    [
+                        egui::pos2(x0 - m, c.y - m),
+                        egui::pos2(x0 + m, c.y + m),
+                    ],
+                    Stroke::new(1.4_f32, col),
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(x0 - m, c.y + m),
+                        egui::pos2(x0 + m, c.y - m),
+                    ],
+                    Stroke::new(1.4_f32, col),
+                );
+            }
+        }
+        Icon::Prev | Icon::Next => {
+            let col = if resp.hovered() { Color32::WHITE } else { MUT };
+            let r = size * 0.22;
+            let dir = if matches!(icon, Icon::Next) { -1.0 } else { 1.0 };
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x + r * 1.1 * dir, c.y - r),
+                    egui::pos2(c.x + r * 1.1 * dir, c.y + r),
+                    egui::pos2(c.x - r * 0.5 * dir, c.y),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            p.rect_filled(
+                Rect::from_min_size(
+                    if dir > 0.0 {
+                        egui::pos2(c.x + r * 1.15, c.y - r)
+                    } else {
+                        egui::pos2(c.x - r * 1.45, c.y - r)
+                    },
+                    Vec2::new(size * 0.09, r * 2.0),
+                ),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+    }
+    resp
+}
+
+/// Кнопка-сердечко: серая, пока трек не в любимых, зелёная — когда в любимых.
+fn like_btn(ui: &mut egui::Ui, size: f32, liked: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let col = if liked {
+        if resp.hovered() {
+            Color32::from_rgb(0x27, 0xd8, 0x72)
+        } else {
+            ACCENT
+        }
+    } else if resp.hovered() {
+        TXT
+    } else {
+        Color32::from_rgb(0x78, 0x83, 0x91)
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "♥",
+        FontId::proportional(size * 0.8),
+        col,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if liked {
+            "Убрать из любимых"
+        } else {
+            "В любимые"
+        })
+}
+
+/// Регулятор громкости в стиле Spotify: тонкая полоса, заливка, кружок-ползунок.
+/// Возвращает true, если значение изменилось (клик или протяжка).
+fn volume_slider(ui: &mut egui::Ui, vol: &mut u8) -> bool {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(104.0, 24.0), Sense::click_and_drag());
+    let hovered = resp.hovered() || resp.dragged();
+    let p = ui.painter();
+    let cy = rect.center().y;
+    let bar = Rect::from_min_max(
+        egui::pos2(rect.left(), cy - 2.5),
+        egui::pos2(rect.right(), cy + 2.5),
+    );
+    p.rect_filled(bar, CornerRadius::same(2), Color32::from_rgb(0x2a, 0x31, 0x3b));
+    let frac = (*vol as f32 / 100.0).clamp(0.0, 1.0);
+    let hx = rect.left() + rect.width() * frac;
+    if frac > 0.0 {
+        let filled = Rect::from_min_max(
+            bar.min,
+            egui::pos2(hx.max(bar.left() + 2.0), bar.max.y),
+        );
+        p.rect_filled(
+            filled,
+            CornerRadius::same(2),
+            if hovered {
+                ACCENT
+            } else {
+                Color32::from_rgb(0x17, 0x9e, 0x46)
+            },
+        );
+    }
+    p.circle_filled(
+        egui::pos2(hx, cy),
+        if hovered { 5.5 } else { 4.0 },
+        if hovered {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0xd8, 0xdd, 0xe5)
+        },
+    );
+    let mut changed = false;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nv =
+                (((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * 100.0).round() as u8;
+            if nv != *vol {
+                *vol = nv;
+                changed = true;
+            }
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    changed
+}
+
+fn uv_full() -> Rect {
+    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+}
+
+fn fmt_time(ms: u32) -> String {
+    let s = ms / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// 1234567 → «1 234 567».
+fn fmt_count(n: u64) -> String {
+    let raw = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in raw.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+// ---------- часы ----------
+#[repr(C)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    dow: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(t: *mut WinSystemTime);
+}
+
+fn local_time() -> WinSystemTime {
+    let mut t = WinSystemTime {
+        year: 0,
+        month: 0,
+        dow: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ms: 0,
+    };
+    unsafe { GetLocalTime(&mut t) };
+    t
+}
+
+fn weekday_ru(dow: u16) -> &'static str {
+    match dow {
+        0 => "вс",
+        1 => "пн",
+        2 => "вт",
+        3 => "ср",
+        4 => "чт",
+        5 => "пт",
+        _ => "сб",
+    }
+}
+
+fn month_ru(m: u16) -> &'static str {
+    match m {
+        1 => "января",
+        2 => "февраля",
+        3 => "марта",
+        4 => "апреля",
+        5 => "мая",
+        6 => "июня",
+        7 => "июля",
+        8 => "августа",
+        9 => "сентября",
+        10 => "октября",
+        11 => "ноября",
+        _ => "декабря",
+    }
+}
+
+/// Рисует часы (время и дату) в прямоугольнике `rect`.
+/// `halign` — выравнивание по горизонтали; `inline` — дата в одну строку
+/// с временем (слева направо), иначе под временем.
+fn paint_clock(
+    p: &egui::Painter,
+    rect: Rect,
+    halign: egui::Align,
+    time_size: f32,
+    date_size: f32,
+    inline: bool,
+    with_date: bool,
+) {
+    let t = local_time();
+    let time = format!("{:02}:{:02}", t.hour, t.minute);
+    let date = format!("{}, {} {}", weekday_ru(t.dow), t.day, month_ru(t.month));
+    let (x, anchor) = match halign {
+        egui::Align::Min => (rect.left(), Align2::LEFT_TOP),
+        egui::Align::Center => (rect.center().x, Align2::CENTER_TOP),
+        egui::Align::Max => (rect.right(), Align2::RIGHT_TOP),
+    };
+    let row_h = time_size * 1.18;
+    let stacked = !inline && with_date;
+    let total_h = if stacked {
+        row_h + date_size * 1.25 + 1.0
+    } else {
+        row_h
+    };
+    let top = rect.center().y - total_h * 0.5;
+    if inline {
+        let r = p.text(
+            egui::pos2(rect.left(), top),
+            Align2::LEFT_TOP,
+            time,
+            FontId::proportional(time_size),
+            TXT,
+        );
+        if with_date {
+            p.text(
+                egui::pos2(r.right() + 8.0, top + (row_h - date_size * 1.2).max(0.0) * 0.5),
+                Align2::LEFT_TOP,
+                date,
+                FontId::proportional(date_size),
+                MUT,
+            );
+        }
+    } else {
+        let r = p.text(
+            egui::pos2(x, top),
+            anchor,
+            time,
+            FontId::proportional(time_size),
+            TXT,
+        );
+        if with_date {
+            p.text(
+                egui::pos2(x, r.bottom() + 1.0),
+                anchor,
+                date,
+                FontId::proportional(date_size),
+                MUT,
+            );
+        }
+    }
+}
+
+/// «1 слушатель», «12 слушателей», «1 234 слушателя».
+fn listeners_text(n: u64) -> String {
+    let last2 = n % 100;
+    let last = n % 10;
+    let word = if (11..=14).contains(&last2) {
+        "слушателей"
+    } else if last == 1 {
+        "слушатель"
+    } else if (2..=4).contains(&last) {
+        "слушателя"
+    } else {
+        "слушателей"
+    };
+    format!("{} {word}", fmt_count(n))
+}
+
+// ---------- знак spotylite: перо лежит на полке ----------
+
+/// Перо: основание и остриё в единичном круге (радиус 1, центр в нуле).
+const FEATHER_BASE: egui::Vec2 = egui::Vec2::new(-0.44, 0.24);
+const FEATHER_TIP: egui::Vec2 = egui::Vec2::new(0.66, -0.50);
+/// Ширина опахала по обе стороны от стержня — широкое, как у пера Lithium.
+const FEATHER_W_UP: f32 = 0.80;
+const FEATHER_W_DOWN: f32 = 0.62;
+/// Голый стержень за основанием и его толщина.
+const FEATHER_STEM: f32 = 0.30;
+const FEATHER_STEM_W: f32 = 0.065;
+/// Светлый стержень внутри опахала.
+const FEATHER_QUILL_W: f32 = 0.075;
+/// Цвет опахала — светлый, как у значка Lithium.
+const FEATHER_COL: egui::Color32 = egui::Color32::from_rgb(0xf1, 0xfb, 0xf4);
+
+/// Направление пера и перпендикуляр к нему.
+fn feather_frame() -> (egui::Vec2, egui::Vec2) {
+    let u = (FEATHER_TIP - FEATHER_BASE).normalized();
+    (u, egui::Vec2::new(-u.y, u.x))
+}
+
+/// Контур опахала: широкая выпуклая форма с острым кончиком.
+fn feather_outline() -> Vec<egui::Vec2> {
+    let (_, v) = feather_frame();
+    let mid = (FEATHER_BASE + FEATHER_TIP) * 0.5;
+    let ctrl_up = mid - v * FEATHER_W_UP;
+    let ctrl_dn = mid + v * FEATHER_W_DOWN;
+    let n = 30;
+    let mut pts = Vec::with_capacity(2 * n + 2);
+    // верхняя кромка — до самого острия
+    for i in 0..=n {
+        let t = i as f32 / n as f32;
+        pts.push(quad_point(FEATHER_BASE, ctrl_up, FEATHER_TIP, t));
+    }
+    // нижняя кромка — обратно к основанию
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        pts.push(quad_point(FEATHER_TIP, ctrl_dn, FEATHER_BASE, t));
+    }
+    pts
+}
+
+/// Рваные вырезы на нижней кромке — «перья» как у значка Lithium.
+fn feather_notches() -> Vec<(egui::Vec2, f32)> {
+    let (_, v) = feather_frame();
+    let mid = (FEATHER_BASE + FEATHER_TIP) * 0.5;
+    let ctrl_dn = mid + v * FEATHER_W_DOWN;
+    let mut out = Vec::new();
+    for (t, rr) in [(0.15f32, 0.135f32), (0.33, 0.120), (0.51, 0.100)] {
+        let edge = quad_point(FEATHER_TIP, ctrl_dn, FEATHER_BASE, t);
+        out.push((edge, rr));
+    }
+    out
+}
+
+/// Стержень пера (выступает за опахало к полке).
+fn feather_stem() -> (egui::Vec2, egui::Vec2, f32) {
+    let (u, _) = feather_frame();
+    let len = (FEATHER_TIP - FEATHER_BASE).length();
+    (
+        FEATHER_BASE - u * FEATHER_STEM,
+        FEATHER_BASE + u * (0.20 * len),
+        FEATHER_STEM_W,
+    )
+}
+
+/// Светлый стержень внутри опахала: от основания почти до острия.
+fn feather_quill() -> (egui::Vec2, egui::Vec2, f32) {
+    let (u, _) = feather_frame();
+    let len = (FEATHER_TIP - FEATHER_BASE).length();
+    (
+        FEATHER_BASE + u * (0.11 * len),
+        FEATHER_TIP - u * (0.24 * len),
+        FEATHER_QUILL_W,
+    )
+}
+
+fn quad_point(p0: egui::Vec2, p1: egui::Vec2, p2: egui::Vec2, t: f32) -> egui::Vec2 {
+    let mt = 1.0 - t;
+    p0 * (mt * mt) + p1 * (2.0 * mt * t) + p2 * (t * t)
+}
+
+fn point_in_poly(poly: &[egui::Vec2], p: egui::Vec2) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[j];
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if p.x < x {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_to_segment(p: egui::Vec2, a: egui::Vec2, b: egui::Vec2) -> f32 {
+    let ab = b - a;
+    let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+/// Знак в интерфейсе: зелёный круг и лежащее в нём светлое перо.
+fn paint_brand(painter: &egui::Painter, rect: egui::Rect, hot: bool) {
+    let r = rect.width().min(rect.height()) * 0.5;
+    let c = rect.center();
+    let green = if hot {
+        Color32::from_rgb(0x25, 0xd2, 0x66)
+    } else {
+        ACCENT
+    };
+    let feather = FEATHER_COL;
+    painter.circle_filled(c, r, green);
+
+    // стержень пера
+    let (s0, s1, sw) = feather_stem();
+    let sw = (sw * r).max(0.9);
+    let p0 = c + s0 * r;
+    let p1 = c + s1 * r;
+    painter.line_segment([p0, p1], egui::Stroke::new(sw, feather));
+    painter.circle_filled(p0, sw * 0.5, feather);
+
+    let outline: Vec<egui::Pos2> = feather_outline().iter().map(|v| c + *v * r).collect();
+    painter.add(egui::Shape::convex_polygon(
+        outline,
+        feather,
+        egui::Stroke::NONE,
+    ));
+
+    // вырезы-бородки и стержень — зелёным по светлому опахалу
+    for (npos, nr) in feather_notches() {
+        painter.circle_filled(c + npos * r, (nr * r).max(0.9), green);
+    }
+    let (q0, q1, qw) = feather_quill();
+    let qw = (qw * r).max(1.0);
+    let qa = c + q0 * r;
+    let qb = c + q1 * r;
+    painter.line_segment([qa, qb], egui::Stroke::new(qw, green));
+    painter.circle_filled(qa, qw * 0.5, green);
+    painter.circle_filled(qb, qw * 0.5, green);
+}
+
+/// Иконка окна: тот же знак, отрисованный в RGBA (без сглаживания из egui).
+fn brand_icon(size: u32) -> egui::IconData {
+    let outline = feather_outline();
+    let (s0, s1, sw) = feather_stem();
+    let (q0, q1, qw) = feather_quill();
+    let notches = feather_notches();
+    let n = 4usize;
+    let total = (n * n) as f32;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let mut cov = 0.0f32;
+            let mut sum = [0.0f32; 3];
+            for sy in 0..n {
+                for sx in 0..n {
+                    let fx = (x as f32 + (sx as f32 + 0.5) / n as f32) / size as f32;
+                    let fy = (y as f32 + (sy as f32 + 0.5) / n as f32) / size as f32;
+                    let p = egui::vec2(fx * 2.0 - 1.0, fy * 2.0 - 1.0) / 0.96;
+                    if p.length_sq() > 1.0 {
+                        continue;
+                    }
+                    cov += 1.0;
+                    let dark = point_in_poly(&outline, p)
+                        || dist_to_segment(p, s0, s1) <= sw * 0.5;
+                    let cut = notches
+                        .iter()
+                        .any(|(c, rr)| (p - *c).length() <= *rr);
+                    let light = dark && dist_to_segment(p, q0, q1) <= qw * 0.5;
+                    let col = if dark && !cut && !light {
+                        FEATHER_COL
+                    } else {
+                        ACCENT
+                    };
+                    sum[0] += col.r() as f32;
+                    sum[1] += col.g() as f32;
+                    sum[2] += col.b() as f32;
+                }
+            }
+            if cov > 0.0 {
+                rgba.push((sum[0] / cov) as u8);
+                rgba.push((sum[1] / cov) as u8);
+                rgba.push((sum[2] / cov) as u8);
+                rgba.push((255.0 * cov / total) as u8);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    }
+}
+
+/// Домик (кнопка «Главная»): нарисован вручную, чтобы не зависеть от шрифта.
+fn paint_home(p: &egui::Painter, rect: egui::Rect, col: Color32) {
+    let w = rect.width();
+    let st = egui::Stroke::new((w * 0.10).max(1.3), col);
+    let left_y = rect.top() + w * 0.44;
+    let base_y = rect.bottom() - w * 0.06;
+    let left = egui::pos2(rect.left() + w * 0.06, left_y);
+    let right = egui::pos2(rect.right() - w * 0.06, left_y);
+    let apex = egui::pos2(rect.center().x, rect.top() + w * 0.04);
+    p.add(egui::Shape::line(
+        vec![left, apex, right],
+        st,
+    ));
+    p.add(egui::Shape::line(
+        vec![
+            left,
+            egui::pos2(left.x, base_y),
+            egui::pos2(right.x, base_y),
+            right,
+        ],
+        st,
+    ));
+    let dw = w * 0.26;
+    let dh = w * 0.34;
+    let cx = rect.center().x;
+    p.add(egui::Shape::line(
+        vec![
+            egui::pos2(cx - dw / 2.0, base_y),
+            egui::pos2(cx - dw / 2.0, base_y - dh),
+            egui::pos2(cx + dw / 2.0, base_y - dh),
+            egui::pos2(cx + dw / 2.0, base_y),
+        ],
+        st,
+    ));
+}
+
+fn decode_texture(ctx: &egui::Context, url: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(url, color, egui::TextureOptions::LINEAR))
+}
+
+fn style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts.font_data.insert(
+            "segoe".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(data)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe".to_owned());
+    }
+    // Символьный Segoe — запасной шрифт для значков вроде ⌂, которых нет в основном.
+    if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+        fonts.font_data.insert(
+            "sym".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(data)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("sym".to_owned());
+    }
+    ctx.set_fonts(fonts);
+
+    let mut style = (*ctx.style()).clone();
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = SIDEBAR;
+    v.extreme_bg_color = Color32::from_rgb(0x1b, 0x20, 0x28);
+    v.override_text_color = Some(TXT);
+    v.selection.bg_fill = ACCENT;
+    v.widgets.inactive.bg_fill = CARD;
+    v.widgets.hovered.bg_fill = CARD_HOVER;
+    v.widgets.active.bg_fill = CARD_HOVER;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TXT);
+    style.visuals = v;
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    ctx.set_style(style);
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Настройки пишем на диск с небольшой задержкой — при перетаскивании
+        // края панели они меняются каждый кадр.
+        if let Some(t) = self.settings_dirty {
+            if t.elapsed() >= Duration::from_millis(600) {
+                self.settings_dirty = None;
+                self.settings.save();
+            }
+        }
+        self.pump();
+        if self.screen == Screen::Main {
+            self.maybe_lyrics();
+        }
+        if let Some(due) = self.search_due {
+            if due.elapsed() >= Duration::from_millis(350) {
+                self.search_due = None;
+                self.fire_search();
+            }
+        }
+        match self.screen {
+            Screen::Login => self.login_ui(ctx),
+            Screen::LoggingIn => self.logging_ui(ctx),
+            Screen::SoloistKey => self.soloist_key_ui(ctx),
+            Screen::Main => self.main_ui(ctx),
+        }
+        if self.screen == Screen::Main {
+            let now = Instant::now();
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+            let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            if !minimized && self.device_id.is_some() {
+                // Опрос — главный расход квоты Spotify. Пока окно в фокусе,
+                // спрашиваем часто (позицию и трек); в фоне — редко, а когда
+                // окно свёрнуто, не спрашиваем вовсе.
+                let interval = if self.fast_poll {
+                    Duration::from_millis(1200)
+                } else if !focused {
+                    Duration::from_secs(12)
+                } else if self.dj && self.playing {
+                    // DJ проговаривает вставки между треками — их надо успеть поймать.
+                    Duration::from_millis(1500)
+                } else if self.playing {
+                    Duration::from_millis(2500)
+                } else {
+                    Duration::from_millis(5000)
+                };
+                if !self.state_pending && now.duration_since(self.last_poll) >= interval {
+                    self.last_poll = now;
+                    self.state_pending = true;
+                    self.ctrl(api::Req::PlayerState);
+                }
+            }
+            if self.profile.id.is_empty()
+                && now.duration_since(self.last_profile_poll) >= Duration::from_secs(900)
+            {
+                self.last_profile_poll = now;
+                self.req(api::Req::Profile);
+            }
+            if self.device_id.is_none()
+                && now.duration_since(self.last_dev_poll) >= Duration::from_secs(3)
+            {
+                self.last_dev_poll = now;
+                self.ctrl(api::Req::Devices);
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.pl_tx {
+            let _ = tx.send(player::Cmd::Shutdown);
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn"),
+    )
+    .init();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([900.0, 600.0])
+            // Обычное окно, не «поверх всех».
+            .with_window_level(egui::WindowLevel::Normal)
+            .with_icon(brand_icon(64))
+            .with_title("spotylite"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "spotylite",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}
