@@ -26,6 +26,9 @@ const ACCENT: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54);
 /// Размер мини-плеера (отдельное окно поверх всех).
 const MINI_W: f32 = 424.0;
 const MINI_H: f32 = 120.0;
+/// До каких пор мини-плеер можно сжать и растянуть по ширине.
+const MINI_MIN_W: f32 = 244.0;
+const MINI_MAX_W: f32 = 720.0;
 
 /// Сколько обложек держим в видеопамяти. Каждая — 64…640 px в RGBA;
 /// 240 штук в худшем случае ≈ 60–90 МБ, обычно заметно меньше.
@@ -313,6 +316,9 @@ struct App {
     mini_open: bool,
     /// Позиция, с которой открылось мини-окно (чтобы оно не прыгало).
     mini_pos: Option<egui::Pos2>,
+    /// Последний размер мини-окна: пользователь может его сжать, и после
+    /// повторного открытия окно должно быть таким же.
+    mini_size: egui::Vec2,
     /// Устройства Spotify и открыт ли список выбора устройства.
     devices: Vec<api::Device>,
     dev_open: bool,
@@ -445,6 +451,7 @@ impl App {
             lyr_free: false,
             mini_open: false,
             mini_pos: None,
+            mini_size: egui::vec2(MINI_W, MINI_H),
             devices: Vec::new(),
             dev_open: false,
             key_input: String::new(),
@@ -1760,21 +1767,25 @@ impl App {
             return;
         }
         // Появляется у правого нижнего угла главного окна.
+        let (mw, mh) = (self.mini_size.x, self.mini_size.y);
         self.mini_pos = self.ctx.input(|i| i.viewport().outer_rect).map(|r| {
             egui::pos2(
-                (r.right() - MINI_W - 24.0).max(0.0),
-                (r.bottom() - MINI_H - 48.0).max(0.0),
+                (r.right() - mw - 24.0).max(0.0),
+                (r.bottom() - mh - 48.0).max(0.0),
             )
         });
         self.mini_open = true;
     }
 
     /// Маленькое окно поверх всех окон: обложка, трек, строка текста и кнопки.
+    /// Окно можно тянуть за края — раскладка подстраивается под ширину.
     fn mini_player(&mut self, ctx: &egui::Context) {
         let mut builder = egui::ViewportBuilder::default()
             .with_title("spotylite — мини")
-            .with_inner_size([MINI_W, MINI_H])
-            .with_resizable(false)
+            .with_inner_size([self.mini_size.x, self.mini_size.y])
+            .with_resizable(true)
+            .with_min_inner_size([MINI_MIN_W, MINI_H])
+            .with_max_inner_size([MINI_MAX_W, MINI_H])
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop);
         if let Some(pos) = self.mini_pos {
@@ -1790,6 +1801,10 @@ impl App {
             |ctx, _class| {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     closed = true;
+                }
+                // Запоминаем размер: после сжатия окно должно открыться таким же.
+                if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+                    self.mini_size = r.size();
                 }
                 egui::CentralPanel::default()
                     .frame(
@@ -1814,52 +1829,104 @@ impl App {
 
                         let inner = ui.available_rect_before_wrap();
 
-                        // Обложка слева — та же, что в нижней панели.
-                        let cover = 54.0;
-                        let cover_rect = Rect::from_min_size(
-                            egui::pos2(inner.left(), inner.center().y - cover * 0.5),
-                            Vec2::splat(cover),
-                        );
-                        let cover_url = self
-                            .now
-                            .as_ref()
-                            .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()));
-                        let tex = cover_url
-                            .as_deref()
-                            .and_then(|u| self.tex(u))
-                            .map(|t| t.id());
-                        match tex {
-                            Some(id) => {
-                                ui.put(
-                                    cover_rect,
-                                    egui::Image::from_texture(egui::load::SizedTexture::new(
-                                        id,
-                                        Vec2::splat(cover),
-                                    ))
-                                    .corner_radius(8),
-                                );
+                        // Края окна тянутся мышью: заголовка нет, поэтому зоны
+                        // для ресайза делаем сами (только по ширине).
+                        let edge = 6.0;
+                        for (dir, key, rect) in [
+                            (
+                                egui::ResizeDirection::West,
+                                "w",
+                                Rect::from_min_max(
+                                    inner.min,
+                                    egui::pos2(inner.left() + edge, inner.bottom()),
+                                ),
+                            ),
+                            (
+                                egui::ResizeDirection::East,
+                                "e",
+                                Rect::from_min_max(
+                                    egui::pos2(inner.right() - edge, inner.top()),
+                                    inner.max,
+                                ),
+                            ),
+                        ] {
+                            let grip = ui.interact(
+                                rect,
+                                egui::Id::new(("mini_grip", key)),
+                                Sense::drag(),
+                            );
+                            if grip.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                             }
-                            None => {
-                                ui.painter().rect_filled(
-                                    cover_rect,
-                                    CornerRadius::same(8),
-                                    CARD_HOVER,
-                                );
+                            if grip.drag_started() {
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
                             }
                         }
 
+                        // Чем уже окно, тем меньше элементов: сначала убираем
+                        // обложку, потом строку текста, потом лишние кнопки.
+                        let w = inner.width();
+                        let cover_on = w >= 396.0;
+                        let line_on = w >= 306.0;
+                        let extra_on = w >= 262.0;
+
+                        // Обложка слева — та же, что в нижней панели.
+                        let cover = 54.0;
+                        let mut col_left = inner.left();
+                        if cover_on {
+                            let cover_rect = Rect::from_min_size(
+                                egui::pos2(inner.left(), inner.center().y - cover * 0.5),
+                                Vec2::splat(cover),
+                            );
+                            let cover_url = self
+                                .now
+                                .as_ref()
+                                .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()));
+                            let tex = cover_url
+                                .as_deref()
+                                .and_then(|u| self.tex(u))
+                                .map(|t| t.id());
+                            match tex {
+                                Some(id) => {
+                                    ui.put(
+                                        cover_rect,
+                                        egui::Image::from_texture(
+                                            egui::load::SizedTexture::new(
+                                                id,
+                                                Vec2::splat(cover),
+                                            ),
+                                        )
+                                        .corner_radius(8),
+                                    );
+                                }
+                                None => {
+                                    ui.painter().rect_filled(
+                                        cover_rect,
+                                        CornerRadius::same(8),
+                                        CARD_HOVER,
+                                    );
+                                }
+                            }
+                            col_left = cover_rect.right() + 12.0;
+                        }
+
                         // Правая колонка: название, строка текста, кнопки.
-                        let col = Rect::from_min_max(
-                            egui::pos2(cover_rect.right() + 12.0, inner.top()),
-                            inner.max,
-                        );
+                        let col =
+                            Rect::from_min_max(egui::pos2(col_left, inner.top()), inner.max);
                         ui.scope_builder(
                             egui::UiBuilder::new()
                                 .max_rect(col)
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                             |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add_space(10.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                // Блок центрируем по высоте: без строки текста
+                                // он короче, и прижимать его к верху не нужно.
+                                let block = 19.0
+                                    + if line_on { 2.0 + 16.0 } else { 0.0 }
+                                    + 8.0
+                                    + 34.0;
+                                ui.add_space(((inner.height() - block) * 0.5).max(4.0));
                                 // Название трека и крестик.
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1899,74 +1966,85 @@ impl App {
                                     }
                                 });
 
-                                // Одна строка: текст песни, а если его нет — исполнитель.
-                                let line = if self.now.is_some() {
-                                    self.current_lyric()
-                                        .or_else(|| {
-                                            self.now.as_ref().map(|t| t.artists.clone())
-                                        })
-                                        .unwrap_or_default()
-                                } else {
-                                    "Выбери трек в главном окне".to_string()
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(line).size(11.5).color(MUT),
-                                    )
-                                    .truncate(),
-                                );
+                                if line_on {
+                                    // Одна строка: текст песни, а если его нет — исполнитель.
+                                    let line = if self.now.is_some() {
+                                        self.current_lyric()
+                                            .or_else(|| {
+                                                self.now.as_ref().map(|t| t.artists.clone())
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        "Выбери трек в главном окне".to_string()
+                                    };
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line).size(11.5).color(MUT),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                                 ui.add_space(8.0);
 
                                 // Перемешивание, транспорт и DJ — по центру; лайк — справа.
-                                let row = 26.0 + 6.0 + 26.0 + 6.0 + 34.0 + 6.0 + 26.0 + 8.0 + 34.0;
+                                // В узком окне перемешивание и DJ убираем.
+                                let row = if extra_on {
+                                    26.0 + 6.0 + 26.0 + 6.0 + 34.0 + 6.0 + 26.0 + 8.0 + 34.0
+                                } else {
+                                    26.0 + 6.0 + 34.0 + 6.0 + 26.0
+                                };
                                 let lead = ((ui.available_width() - row) * 0.5).max(0.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.add_space(lead);
-                                    let sh =
-                                        icon_btn_state(ui, 26.0, Icon::Shuffle, self.shuffle.is_on());
-                                    if self.shuffle.is_smart() {
-                                        ui.painter().circle_filled(
-                                            egui::pos2(
-                                                sh.rect.right() - 2.0,
-                                                sh.rect.top() + 4.0,
-                                            ),
-                                            2.2,
-                                            Color32::from_rgb(0x7d, 0xf0, 0xa8),
+                                    if extra_on {
+                                        let sh = icon_btn_state(
+                                            ui,
+                                            26.0,
+                                            Icon::Shuffle,
+                                            self.shuffle.is_on(),
                                         );
-                                    }
-                                    let hint = match self.shuffle {
-                                        ShuffleMode::Off => "Перемешивание выключено",
-                                        ShuffleMode::On => "Обычное перемешивание",
-                                        ShuffleMode::Smart => {
-                                            "Умное перемешивание: подмешивает похожие треки"
-                                        }
-                                    };
-                                    if sh.on_hover_text(hint).clicked() {
-                                        if self.dj {
-                                            self.toast(
-                                                "В режиме DJ Spotify сам управляет очередью",
+                                        if self.shuffle.is_smart() {
+                                            ui.painter().circle_filled(
+                                                egui::pos2(sh.rect.right() - 2.0, sh.rect.top() + 4.0),
+                                                2.2,
+                                                Color32::from_rgb(0x7d, 0xf0, 0xa8),
                                             );
-                                        } else {
-                                            let next = match self.shuffle {
-                                                ShuffleMode::Off => ShuffleMode::On,
-                                                ShuffleMode::On => ShuffleMode::Smart,
-                                                ShuffleMode::Smart => ShuffleMode::Off,
-                                            };
-                                            self.shuffle = next;
-                                            self.smart_mark = 0;
-                                            if self.playback_ours {
-                                                if let Some(d) = self.cmd_device() {
-                                                    self.ctrl(api::Req::Shuffle(
-                                                        d,
-                                                        next.is_on(),
-                                                    ));
-                                                    self.poll_soon();
+                                        }
+                                        let hint = match self.shuffle {
+                                            ShuffleMode::Off => "Перемешивание выключено",
+                                            ShuffleMode::On => "Обычное перемешивание",
+                                            ShuffleMode::Smart => {
+                                                "Умное перемешивание: подмешивает похожие треки"
+                                            }
+                                        };
+                                        if sh.on_hover_text(hint).clicked() {
+                                            if self.dj {
+                                                self.toast(
+                                                    "В режиме DJ Spotify сам управляет очередью",
+                                                );
+                                            } else {
+                                                let next = match self.shuffle {
+                                                    ShuffleMode::Off => ShuffleMode::On,
+                                                    ShuffleMode::On => ShuffleMode::Smart,
+                                                    ShuffleMode::Smart => ShuffleMode::Off,
+                                                };
+                                                self.shuffle = next;
+                                                self.smart_mark = 0;
+                                                if self.playback_ours {
+                                                    if let Some(d) = self.cmd_device() {
+                                                        self.ctrl(api::Req::Shuffle(
+                                                            d,
+                                                            next.is_on(),
+                                                        ));
+                                                        self.poll_soon();
+                                                    }
                                                 }
                                             }
                                         }
+                                        ui.add_space(6.0);
                                     }
-                                    ui.add_space(6.0);
                                     if icon_btn(ui, 26.0, Icon::Prev).clicked() {
                                         if let Some(d) = self.cmd_device() {
                                             self.ctrl(api::Req::Prev(d));
@@ -1998,32 +2076,34 @@ impl App {
                                             self.poll_soon();
                                         }
                                     }
-                                    ui.add_space(8.0);
-                                    // DJ — как в нижней панели, только компактнее.
-                                    let dj = egui::Button::new(
-                                        RichText::new("DJ").size(11.5).strong().color(
-                                            if self.dj {
-                                                Color32::from_rgb(0x07, 0x0a, 0x0d)
-                                            } else {
-                                                MUT
-                                            },
-                                        ),
-                                    )
-                                    .fill(if self.dj {
-                                        ACCENT
-                                    } else {
-                                        Color32::from_rgb(0x16, 0x1a, 0x20)
-                                    })
-                                    .corner_radius(11)
-                                    .min_size(Vec2::new(34.0, 22.0));
-                                    if ui
-                                        .add(dj)
-                                        .on_hover_text(
-                                            "DJ — Spotify подбирает и миксует треки сам",
+                                    if extra_on {
+                                        ui.add_space(8.0);
+                                        // DJ — как в нижней панели, только компактнее.
+                                        let dj = egui::Button::new(
+                                            RichText::new("DJ").size(11.5).strong().color(
+                                                if self.dj {
+                                                    Color32::from_rgb(0x07, 0x0a, 0x0d)
+                                                } else {
+                                                    MUT
+                                                },
+                                            ),
                                         )
-                                        .clicked()
-                                    {
-                                        self.start_dj();
+                                        .fill(if self.dj {
+                                            ACCENT
+                                        } else {
+                                            Color32::from_rgb(0x16, 0x1a, 0x20)
+                                        })
+                                        .corner_radius(11)
+                                        .min_size(Vec2::new(34.0, 22.0));
+                                        if ui
+                                            .add(dj)
+                                            .on_hover_text(
+                                                "DJ — Spotify подбирает и миксует треки сам",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.start_dj();
+                                        }
                                     }
                                     ui.add_space(
                                         (ui.available_width() - 24.0).max(6.0),
