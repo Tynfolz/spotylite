@@ -1820,9 +1820,9 @@ impl App {
                     );
                     let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
                     let dots = [
-                        (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
-                        (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "–"),
                         (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "+"),
+                        (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "–"),
+                        (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
                     ];
                     for (i, (col, glyph)) in dots.iter().enumerate() {
                         let center = egui::pos2(
@@ -1844,9 +1844,9 @@ impl App {
                         }
                         if resp.clicked() {
                             ui.ctx().send_viewport_cmd(match i {
-                                0 => egui::ViewportCommand::Close,
+                                0 => egui::ViewportCommand::Maximized(!maximized),
                                 1 => egui::ViewportCommand::Minimized(true),
-                                _ => egui::ViewportCommand::Maximized(!maximized),
+                                _ => egui::ViewportCommand::Close,
                             });
                         }
                     }
