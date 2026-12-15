@@ -23,6 +23,10 @@ const TXT: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf5);
 const MUT: Color32 = Color32::from_rgb(0x93, 0x9d, 0xab);
 const ACCENT: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54);
 
+/// Размер мини-плеера (отдельное окно поверх всех).
+const MINI_W: f32 = 424.0;
+const MINI_H: f32 = 120.0;
+
 /// Сколько обложек держим в видеопамяти. Каждая — 64…640 px в RGBA;
 /// 240 штук в худшем случае ≈ 60–90 МБ, обычно заметно меньше.
 const MAX_TEXTURES: usize = 240;
@@ -305,6 +309,10 @@ struct App {
     lyr_scroll: f32,
     /// Пользователь листает текст сам — авто-прокрутка на паузе.
     lyr_free: bool,
+    /// Открыт мини-плеер — маленькое окно поверх всех окон.
+    mini_open: bool,
+    /// Позиция, с которой открылось мини-окно (чтобы оно не прыгало).
+    mini_pos: Option<egui::Pos2>,
     /// Устройства Spotify и открыт ли список выбора устройства.
     devices: Vec<api::Device>,
     dev_open: bool,
@@ -435,6 +443,8 @@ impl App {
             lyrics_cur: None,
             lyr_scroll: 0.0,
             lyr_free: false,
+            mini_open: false,
+            mini_pos: None,
             devices: Vec::new(),
             dev_open: false,
             key_input: String::new(),
@@ -1548,6 +1558,12 @@ impl App {
 
     // ================= основной экран =================
     fn main_ui(&mut self, ctx: &egui::Context) {
+        // Ctrl+M — мини-плеер поверх всех окон.
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::M)
+        }) {
+            self.toggle_mini();
+        }
         egui::TopBottomPanel::bottom("player")
             .exact_height(110.0)
             .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(18, 12)))
@@ -1733,6 +1749,315 @@ impl App {
             let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+    }
+
+    /// Открыть или закрыть мини-плеер.
+    fn toggle_mini(&mut self) {
+        if self.mini_open {
+            self.mini_open = false;
+            self.mini_pos = None;
+            return;
+        }
+        // Появляется у правого нижнего угла главного окна.
+        self.mini_pos = self.ctx.input(|i| i.viewport().outer_rect).map(|r| {
+            egui::pos2(
+                (r.right() - MINI_W - 24.0).max(0.0),
+                (r.bottom() - MINI_H - 48.0).max(0.0),
+            )
+        });
+        self.mini_open = true;
+    }
+
+    /// Маленькое окно поверх всех окон: обложка, трек, строка текста и кнопки.
+    fn mini_player(&mut self, ctx: &egui::Context) {
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("spotylite — мини")
+            .with_inner_size([MINI_W, MINI_H])
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        if let Some(pos) = self.mini_pos {
+            builder = builder.with_position(pos);
+        }
+
+        let mut hide = false;
+        let mut closed = false;
+        let mut show_main = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("spotylite_mini"),
+            builder,
+            |ctx, _class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    closed = true;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(0x0b, 0x0d, 0x10))
+                            .inner_margin(egui::Margin::symmetric(12, 10)),
+                    )
+                    .show(ctx, |ui| {
+                        // Пустые места окна тащат его; двойной клик — на главное окно.
+                        let drag = ui.interact(
+                            ui.max_rect(),
+                            egui::Id::new("mini_drag"),
+                            Sense::click_and_drag(),
+                        );
+                        if drag.drag_started() {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if drag.double_clicked() {
+                            show_main = true;
+                        }
+
+                        let inner = ui.available_rect_before_wrap();
+
+                        // Обложка слева — та же, что в нижней панели.
+                        let cover = 54.0;
+                        let cover_rect = Rect::from_min_size(
+                            egui::pos2(inner.left(), inner.center().y - cover * 0.5),
+                            Vec2::splat(cover),
+                        );
+                        let cover_url = self
+                            .now
+                            .as_ref()
+                            .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()));
+                        let tex = cover_url
+                            .as_deref()
+                            .and_then(|u| self.tex(u))
+                            .map(|t| t.id());
+                        match tex {
+                            Some(id) => {
+                                ui.put(
+                                    cover_rect,
+                                    egui::Image::from_texture(egui::load::SizedTexture::new(
+                                        id,
+                                        Vec2::splat(cover),
+                                    ))
+                                    .corner_radius(8),
+                                );
+                            }
+                            None => {
+                                ui.painter().rect_filled(
+                                    cover_rect,
+                                    CornerRadius::same(8),
+                                    CARD_HOVER,
+                                );
+                            }
+                        }
+
+                        // Правая колонка: название, строка текста, кнопки.
+                        let col = Rect::from_min_max(
+                            egui::pos2(cover_rect.right() + 12.0, inner.top()),
+                            inner.max,
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(col)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add_space(10.0);
+                                // Название трека и крестик.
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let title = self
+                                        .now
+                                        .as_ref()
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_else(|| "Ничего не играет".to_string());
+                                    let title_w = (ui.available_width() - 24.0).max(60.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(title_w, 19.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            // set_min_width держит место под всю строку,
+                                            // иначе крестик прилипает к концу названия.
+                                            ui.set_min_width(title_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title)
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(TXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.add_space(4.0);
+                                    let x = ui.add(
+                                        egui::Button::new(
+                                            RichText::new("✕").size(12.0).color(MUT),
+                                        )
+                                        .frame(false),
+                                    );
+                                    if x.on_hover_text("Скрыть мини-плеер").clicked() {
+                                        hide = true;
+                                    }
+                                });
+
+                                // Одна строка: текст песни, а если его нет — исполнитель.
+                                let line = if self.now.is_some() {
+                                    self.current_lyric()
+                                        .or_else(|| {
+                                            self.now.as_ref().map(|t| t.artists.clone())
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    "Выбери трек в главном окне".to_string()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).size(11.5).color(MUT),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add_space(8.0);
+
+                                // Перемешивание, транспорт и DJ — по центру; лайк — справа.
+                                let row = 26.0 + 6.0 + 26.0 + 6.0 + 34.0 + 6.0 + 26.0 + 8.0 + 34.0;
+                                let lead = ((ui.available_width() - row) * 0.5).max(0.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(lead);
+                                    let sh =
+                                        icon_btn_state(ui, 26.0, Icon::Shuffle, self.shuffle.is_on());
+                                    if self.shuffle.is_smart() {
+                                        ui.painter().circle_filled(
+                                            egui::pos2(
+                                                sh.rect.right() - 2.0,
+                                                sh.rect.top() + 4.0,
+                                            ),
+                                            2.2,
+                                            Color32::from_rgb(0x7d, 0xf0, 0xa8),
+                                        );
+                                    }
+                                    let hint = match self.shuffle {
+                                        ShuffleMode::Off => "Перемешивание выключено",
+                                        ShuffleMode::On => "Обычное перемешивание",
+                                        ShuffleMode::Smart => {
+                                            "Умное перемешивание: подмешивает похожие треки"
+                                        }
+                                    };
+                                    if sh.on_hover_text(hint).clicked() {
+                                        if self.dj {
+                                            self.toast(
+                                                "В режиме DJ Spotify сам управляет очередью",
+                                            );
+                                        } else {
+                                            let next = match self.shuffle {
+                                                ShuffleMode::Off => ShuffleMode::On,
+                                                ShuffleMode::On => ShuffleMode::Smart,
+                                                ShuffleMode::Smart => ShuffleMode::Off,
+                                            };
+                                            self.shuffle = next;
+                                            self.smart_mark = 0;
+                                            if self.playback_ours {
+                                                if let Some(d) = self.cmd_device() {
+                                                    self.ctrl(api::Req::Shuffle(
+                                                        d,
+                                                        next.is_on(),
+                                                    ));
+                                                    self.poll_soon();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                    if icon_btn(ui, 26.0, Icon::Prev).clicked() {
+                                        if let Some(d) = self.cmd_device() {
+                                            self.ctrl(api::Req::Prev(d));
+                                            self.poll_soon();
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                    let big = if self.playing {
+                                        Icon::Pause
+                                    } else {
+                                        Icon::Play
+                                    };
+                                    if icon_btn(ui, 34.0, big).clicked() {
+                                        if let Some(d) = self.cmd_device() {
+                                            if self.playing {
+                                                self.ctrl(api::Req::Pause(d));
+                                            } else {
+                                                self.ctrl(api::Req::Resume(d));
+                                            }
+                                            self.playing = !self.playing;
+                                            self.pos_at = Instant::now();
+                                            self.poll_soon();
+                                        }
+                                    }
+                                    ui.add_space(6.0);
+                                    if icon_btn(ui, 26.0, Icon::Next).clicked() {
+                                        if let Some(d) = self.cmd_device() {
+                                            self.ctrl(api::Req::Next(d));
+                                            self.poll_soon();
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                    // DJ — как в нижней панели, только компактнее.
+                                    let dj = egui::Button::new(
+                                        RichText::new("DJ").size(11.5).strong().color(
+                                            if self.dj {
+                                                Color32::from_rgb(0x07, 0x0a, 0x0d)
+                                            } else {
+                                                MUT
+                                            },
+                                        ),
+                                    )
+                                    .fill(if self.dj {
+                                        ACCENT
+                                    } else {
+                                        Color32::from_rgb(0x16, 0x1a, 0x20)
+                                    })
+                                    .corner_radius(11)
+                                    .min_size(Vec2::new(34.0, 22.0));
+                                    if ui
+                                        .add(dj)
+                                        .on_hover_text(
+                                            "DJ — Spotify подбирает и миксует треки сам",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_dj();
+                                    }
+                                    ui.add_space(
+                                        (ui.available_width() - 24.0).max(6.0),
+                                    );
+                                    let liked = self
+                                        .now
+                                        .as_ref()
+                                        .map(|t| self.liked.contains(&t.uri))
+                                        .unwrap_or(false);
+                                    if like_btn(ui, 22.0, liked).clicked() {
+                                        if let Some(t) = self.now.clone() {
+                                            self.req(api::Req::ToggleLike(t.uri, !liked));
+                                        }
+                                    }
+                                });
+                            },
+                        );
+                    });
+                if closed {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            },
+        );
+
+        if hide || closed {
+            self.mini_open = false;
+            self.mini_pos = None;
+        }
+        if show_main {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Minimized(false),
+            );
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
         }
     }
 
@@ -3250,6 +3575,25 @@ impl App {
         }
     }
 
+    /// Текущая строка текста для мини-плеера (нужен синхронизированный текст).
+    fn current_lyric(&self) -> Option<String> {
+        let lyr = self.lyrics.as_ref()?;
+        if !lyr.synced || lyr.lines.is_empty() {
+            return None;
+        }
+        let played = self.shown_pos() as i64 + 120;
+        let mut cur: Option<&str> = None;
+        for l in &lyr.lines {
+            if l.ms as i64 <= played {
+                cur = Some(l.text.as_str());
+            } else {
+                break;
+            }
+        }
+        cur.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     fn cmd_device(&mut self) -> Option<String> {
         if self.device_id.is_none() {
             self.err = Some(
@@ -3342,7 +3686,8 @@ impl App {
 
     /// Если открыта вкладка «Текст», держим текст в соответствии с текущим треком.
     fn maybe_lyrics(&mut self) {
-        if !self.queue_open || self.panel != PanelTab::Lyrics || self.lyrics_loading {
+        let wants = (self.queue_open && self.panel == PanelTab::Lyrics) || self.mini_open;
+        if !wants || self.lyrics_loading {
             return;
         }
         let Some(t) = self.now.clone() else {
@@ -4072,6 +4417,14 @@ impl App {
                                 self.refresh_lyrics();
                             }
                         }
+                        ui.add_space(6.0);
+                        let mini = icon_btn_state(ui, 30.0, Icon::Mini, self.mini_open);
+                        if mini
+                            .on_hover_text("Мини-плеер поверх всех окон (Ctrl+M)")
+                            .clicked()
+                        {
+                            self.toggle_mini();
+                        }
                     },
                 );
                 ui.add_space(gap);
@@ -4454,6 +4807,8 @@ enum Icon {
     Queue,
     /// Текст песни: «Aa».
     Lyrics,
+    /// Мини-плеер: маленькое окошко.
+    Mini,
     /// Выбор устройства: монитор и телефон.
     Device,
     /// Динамик: 0 — выключен, 1 — тихо, 2 — громко.
@@ -4584,6 +4939,23 @@ fn icon_btn_state(
                 FontId::proportional(size * 0.52),
                 col,
             );
+        }
+        Icon::Mini => {
+            let col = if active {
+                ACCENT
+            } else if resp.hovered() {
+                TXT
+            } else {
+                MUT
+            };
+            let w = Stroke::new(1.4_f32, col);
+            let outer = Rect::from_center_size(c, Vec2::new(size * 0.64, size * 0.50));
+            p.rect_stroke(outer, CornerRadius::same(3), w, egui::StrokeKind::Inside);
+            let bar = Rect::from_min_max(
+                egui::pos2(outer.left() + 3.0, outer.bottom() - size * 0.16),
+                egui::pos2(outer.right() - 3.0, outer.bottom() - 3.0),
+            );
+            p.rect_filled(bar, CornerRadius::same(1), col);
         }
         Icon::Device => {
             let col = if active {
@@ -5283,11 +5655,16 @@ impl eframe::App for App {
             Screen::SoloistKey => self.soloist_key_ui(ctx),
             Screen::Main => self.main_ui(ctx),
         }
+        if self.screen == Screen::Main && self.mini_open {
+            self.mini_player(ctx);
+        }
         if self.screen == Screen::Main {
             let now = Instant::now();
-            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+            // Мини-плеер — тоже активное окно: пока он открыт, опрашиваем часто,
+            // даже если главное окно свёрнуто.
+            let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || self.mini_open;
             let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-            if !minimized && self.device_id.is_some() {
+            if (!minimized || self.mini_open) && self.device_id.is_some() {
                 // Опрос — главный расход квоты Spotify. Пока окно в фокусе,
                 // спрашиваем часто (позицию и трек); в фоне — редко, а когда
                 // окно свёрнуто, не спрашиваем вовсе.
