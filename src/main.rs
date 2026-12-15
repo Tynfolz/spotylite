@@ -26,9 +26,11 @@ const ACCENT: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54);
 /// Размер мини-плеера (отдельное окно поверх всех).
 const MINI_W: f32 = 424.0;
 const MINI_H: f32 = 120.0;
-/// До каких пор мини-плеер можно сжать и растянуть по ширине.
+/// До каких пор мини-плеер можно сжать и растянуть.
 const MINI_MIN_W: f32 = 244.0;
 const MINI_MAX_W: f32 = 720.0;
+const MINI_MIN_H: f32 = 78.0;
+const MINI_MAX_H: f32 = 220.0;
 
 /// Сколько обложек держим в видеопамяти. Каждая — 64…640 px в RGBA;
 /// 240 штук в худшем случае ≈ 60–90 МБ, обычно заметно меньше.
@@ -319,6 +321,9 @@ struct App {
     /// Последний размер мини-окна: пользователь может его сжать, и после
     /// повторного открытия окно должно быть таким же.
     mini_size: egui::Vec2,
+    /// Мини-окно только что открыли: размер и позицию задаём один раз.
+    /// Если писать их каждый кадр, окно дёргается при перетаскивании края.
+    mini_fresh: bool,
     /// Устройства Spotify и открыт ли список выбора устройства.
     devices: Vec<api::Device>,
     dev_open: bool,
@@ -452,6 +457,7 @@ impl App {
             mini_open: false,
             mini_pos: None,
             mini_size: egui::vec2(MINI_W, MINI_H),
+            mini_fresh: false,
             devices: Vec::new(),
             dev_open: false,
             key_input: String::new(),
@@ -1774,27 +1780,33 @@ impl App {
                 (r.bottom() - mh - 48.0).max(0.0),
             )
         });
+        self.mini_fresh = true;
         self.mini_open = true;
     }
 
     /// Маленькое окно поверх всех окон: обложка, трек, строка текста и кнопки.
-    /// Окно можно тянуть за края — раскладка подстраивается под ширину.
+    /// Окно тянется за края и углы — раскладка подстраивается под размер.
     fn mini_player(&mut self, ctx: &egui::Context) {
         let mut builder = egui::ViewportBuilder::default()
             .with_title("spotylite — мини")
-            .with_inner_size([self.mini_size.x, self.mini_size.y])
             .with_resizable(true)
-            .with_min_inner_size([MINI_MIN_W, MINI_H])
-            .with_max_inner_size([MINI_MAX_W, MINI_H])
+            .with_min_inner_size([MINI_MIN_W, MINI_MIN_H])
+            .with_max_inner_size([MINI_MAX_W, MINI_MAX_H])
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop);
-        if let Some(pos) = self.mini_pos {
-            builder = builder.with_position(pos);
+        // Размер и позицию задаём только при открытии. Иначе каждый кадр
+        // уходит команда «поставь прошлый размер», и окно дрожит при ресайзе.
+        if self.mini_fresh {
+            builder = builder.with_inner_size([self.mini_size.x, self.mini_size.y]);
+            if let Some(pos) = self.mini_pos {
+                builder = builder.with_position(pos);
+            }
         }
 
         let mut hide = false;
         let mut closed = false;
         let mut show_main = false;
+        let mut pointer_down = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("spotylite_mini"),
             builder,
@@ -1802,6 +1814,7 @@ impl App {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     closed = true;
                 }
+                pointer_down = ctx.input(|i| i.pointer.primary_down());
                 // Запоминаем размер: после сжатия окно должно открыться таким же.
                 if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
                     self.mini_size = r.size();
@@ -1809,13 +1822,16 @@ impl App {
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::NONE
-                            .fill(Color32::from_rgb(0x0b, 0x0d, 0x10))
-                            .inner_margin(egui::Margin::symmetric(12, 10)),
+                            .fill(Color32::from_rgb(0x0b, 0x0d, 0x10)),
                     )
                     .show(ctx, |ui| {
+                        // ui.max_rect() — всё окно, включая самые края: по ним
+                        // и тянем размер. Отступ для содержимого делаем сами.
+                        let full = ui.max_rect();
+
                         // Пустые места окна тащат его; двойной клик — на главное окно.
                         let drag = ui.interact(
-                            ui.max_rect(),
+                            full,
                             egui::Id::new("mini_drag"),
                             Sense::click_and_drag(),
                         );
@@ -1827,27 +1843,85 @@ impl App {
                             show_main = true;
                         }
 
-                        let inner = ui.available_rect_before_wrap();
+                        let inner = full.shrink2(egui::vec2(12.0, 10.0));
 
                         // Края окна тянутся мышью: заголовка нет, поэтому зоны
-                        // для ресайза делаем сами (только по ширине).
-                        let edge = 6.0;
-                        for (dir, key, rect) in [
+                        // для ресайза делаем сами. Кнопки рисуются позже и
+                        // забирают клики себе, так что контролам они не мешают.
+                        let edge = 7.0;
+                        let corner = 14.0;
+                        for (dir, key, rect, cursor) in [
                             (
                                 egui::ResizeDirection::West,
                                 "w",
                                 Rect::from_min_max(
-                                    inner.min,
-                                    egui::pos2(inner.left() + edge, inner.bottom()),
+                                    full.min,
+                                    egui::pos2(full.left() + edge, full.bottom()),
                                 ),
+                                egui::CursorIcon::ResizeHorizontal,
                             ),
                             (
                                 egui::ResizeDirection::East,
                                 "e",
                                 Rect::from_min_max(
-                                    egui::pos2(inner.right() - edge, inner.top()),
-                                    inner.max,
+                                    egui::pos2(full.right() - edge, full.top()),
+                                    full.max,
                                 ),
+                                egui::CursorIcon::ResizeHorizontal,
+                            ),
+                            (
+                                egui::ResizeDirection::North,
+                                "n",
+                                Rect::from_min_max(
+                                    full.min,
+                                    egui::pos2(full.right(), full.top() + edge),
+                                ),
+                                egui::CursorIcon::ResizeVertical,
+                            ),
+                            (
+                                egui::ResizeDirection::South,
+                                "s",
+                                Rect::from_min_max(
+                                    egui::pos2(full.left(), full.bottom() - edge),
+                                    full.max,
+                                ),
+                                egui::CursorIcon::ResizeVertical,
+                            ),
+                            (
+                                egui::ResizeDirection::NorthWest,
+                                "nw",
+                                Rect::from_min_max(
+                                    full.min,
+                                    egui::pos2(full.left() + corner, full.top() + corner),
+                                ),
+                                egui::CursorIcon::ResizeNwSe,
+                            ),
+                            (
+                                egui::ResizeDirection::NorthEast,
+                                "ne",
+                                Rect::from_min_max(
+                                    egui::pos2(full.right() - corner, full.top()),
+                                    egui::pos2(full.right(), full.top() + corner),
+                                ),
+                                egui::CursorIcon::ResizeNeSw,
+                            ),
+                            (
+                                egui::ResizeDirection::SouthWest,
+                                "sw",
+                                Rect::from_min_max(
+                                    egui::pos2(full.left(), full.bottom() - corner),
+                                    egui::pos2(full.left() + corner, full.bottom()),
+                                ),
+                                egui::CursorIcon::ResizeNeSw,
+                            ),
+                            (
+                                egui::ResizeDirection::SouthEast,
+                                "se",
+                                Rect::from_min_max(
+                                    egui::pos2(full.right() - corner, full.bottom() - corner),
+                                    full.max,
+                                ),
+                                egui::CursorIcon::ResizeNwSe,
                             ),
                         ] {
                             let grip = ui.interact(
@@ -1856,7 +1930,7 @@ impl App {
                                 Sense::drag(),
                             );
                             if grip.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                ui.ctx().set_cursor_icon(cursor);
                             }
                             if grip.drag_started() {
                                 ui.ctx()
@@ -1864,11 +1938,12 @@ impl App {
                             }
                         }
 
-                        // Чем уже окно, тем меньше элементов: сначала убираем
+                        // Чем меньше окно, тем меньше элементов: сначала убираем
                         // обложку, потом строку текста, потом лишние кнопки.
                         let w = inner.width();
-                        let cover_on = w >= 396.0;
-                        let line_on = w >= 306.0;
+                        let h = inner.height();
+                        let cover_on = w >= 396.0 && h >= 66.0;
+                        let line_on = w >= 306.0 && h >= 84.0;
                         let extra_on = w >= 262.0;
 
                         // Обложка слева — та же, что в нижней панели.
@@ -1920,13 +1995,15 @@ impl App {
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                // Блок центрируем по высоте: без строки текста
-                                // он короче, и прижимать его к верху не нужно.
-                                let block = 19.0
+                                // Блок центрируем по высоте; в низком окне
+                                // отступы поменьше, чтобы всё влезло.
+                                let title_h = if h < 90.0 { 17.0 } else { 19.0 };
+                                let gap_row = if h < 90.0 { 4.0 } else { 8.0 };
+                                let block = title_h
                                     + if line_on { 2.0 + 16.0 } else { 0.0 }
-                                    + 8.0
+                                    + gap_row
                                     + 34.0;
-                                ui.add_space(((inner.height() - block) * 0.5).max(4.0));
+                                ui.add_space(((h - block) * 0.5).max(1.0));
                                 // Название трека и крестик.
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -1937,7 +2014,7 @@ impl App {
                                         .unwrap_or_else(|| "Ничего не играет".to_string());
                                     let title_w = (ui.available_width() - 24.0).max(60.0);
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(title_w, 19.0),
+                                        egui::vec2(title_w, title_h),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             // set_min_width держит место под всю строку,
@@ -1985,7 +2062,7 @@ impl App {
                                         .truncate(),
                                     );
                                 }
-                                ui.add_space(8.0);
+                                ui.add_space(gap_row);
 
                                 // Перемешивание, транспорт и DJ — по центру; лайк — справа.
                                 // В узком окне перемешивание и DJ убираем.
@@ -2127,10 +2204,28 @@ impl App {
                 }
             },
         );
+        self.mini_fresh = false;
 
         if hide || closed {
             self.mini_open = false;
             self.mini_pos = None;
+        } else if !pointer_down {
+            // Если окно всё же вышло за пределы (например, его сжали
+            // программно), возвращаем допустимый размер — но только когда
+            // мышь отпущена, чтобы не спорить с перетаскиванием края.
+            let fixed = egui::vec2(
+                self.mini_size.x.clamp(MINI_MIN_W, MINI_MAX_W),
+                self.mini_size.y.clamp(MINI_MIN_H, MINI_MAX_H),
+            );
+            if (fixed.x - self.mini_size.x).abs() > 0.5
+                || (fixed.y - self.mini_size.y).abs() > 0.5
+            {
+                self.mini_size = fixed;
+                ctx.send_viewport_cmd_to(
+                    egui::ViewportId::from_hash_of("spotylite_mini"),
+                    egui::ViewportCommand::InnerSize(fixed),
+                );
+            }
         }
         if show_main {
             ctx.send_viewport_cmd_to(
@@ -5720,6 +5815,9 @@ impl eframe::App for App {
             }
         }
         self.pump();
+        if std::env::var_os("SPOTYLITE_MINI").is_some() && !self.mini_open {
+            self.toggle_mini();
+        }
         if self.screen == Screen::Main {
             self.maybe_lyrics();
         }
