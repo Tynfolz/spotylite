@@ -1628,14 +1628,15 @@ impl App {
         self.window_chrome(ctx);
     }
 
-    /// Свой заголовок окна: три кружка слева сверху (появляются при наведении),
-    /// невидимая полоса перетаскивания и рамки изменения размера.
-    /// Системные украшения отключены, поэтому всё это рисуем и обрабатываем сами.
+    /// Своё окно без системного заголовка: полоса перетаскивания и рамки
+    /// изменения размера. Три кружка рисуются в верхней панели справа.
     fn window_chrome(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
+        // Кружки живут в верхней панели справа, поэтому показываем их,
+        // пока курсор в её пределах (с небольшим запасом вниз).
         let near_top = ctx
             .input(|i| i.pointer.hover_pos())
-            .map(|p| p.y <= screen.top() + 30.0)
+            .map(|p| p.y <= screen.top() + 66.0)
             .unwrap_or(false);
         // Плавное появление/исчезновение, чтобы не мигало на границе.
         let dt = ctx.input(|i| i.stable_dt.min(0.1));
@@ -1647,59 +1648,20 @@ impl App {
         } else {
             self.title_alpha = target;
         }
-        let a = self.title_alpha.clamp(0.0, 1.0);
-        let tint = |c: egui::Color32| {
-            egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (255.0 * a) as u8)
-        };
-        let glyph_col =
-            egui::Color32::from_rgba_unmultiplied(0x3a, 0x22, 0x1e, (200.0 * a) as u8);
-        let dots = [
-            (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
-            (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "–"),
-            (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "+"),
-        ];
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         egui::Area::new(egui::Id::new("window_chrome"))
             .fixed_pos(screen.left_top())
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                // Фон области: только маленький уголок под кружками, иначе
-                // невидимая область перехватывала бы клики у всего окна.
+                // Маленький невидимый уголок: область не должна перекрывать клики.
                 let _ = ui.allocate_exact_size(Vec2::new(84.0, 24.0), Sense::hover());
-
-                // --- три кружка ---
-                if a > 0.01 {
-                    for (i, (col, glyph)) in dots.iter().enumerate() {
-                        let center = egui::pos2(16.0 + i as f32 * 20.0, 15.0);
-                        let rect = Rect::from_center_size(center, Vec2::splat(18.0));
-                        let resp =
-                            ui.interact(rect, egui::Id::new(("traffic", i)), Sense::click());
-                        ui.painter().circle_filled(center, 6.0, tint(*col));
-                        if resp.hovered() {
-                            ui.painter().text(
-                                center,
-                                Align2::CENTER_CENTER,
-                                glyph,
-                                FontId::proportional(11.0),
-                                glyph_col,
-                            );
-                        }
-                        if resp.clicked() {
-                            ui.ctx().send_viewport_cmd(match i {
-                                0 => egui::ViewportCommand::Close,
-                                1 => egui::ViewportCommand::Minimized(true),
-                                _ => egui::ViewportCommand::Maximized(!maximized),
-                            });
-                        }
-                    }
-                }
 
                 // --- перетаскивание за пустую полоску вверху слева ---
                 // Правую панель и поиск не трогаем: там свои кнопки.
                 {
                     let right = screen.left() + self.settings.sidebar_w.max(96.0);
                     let strip = Rect::from_min_max(
-                        egui::pos2(screen.left() + 80.0, screen.top()),
+                        egui::pos2(screen.left() + 8.0, screen.top()),
                         egui::pos2(right, screen.top() + 24.0),
                     );
                     let resp =
@@ -1820,7 +1782,8 @@ impl App {
             ui.add_space(2.0);
             let clock_here =
                 self.settings.clock && self.settings.clock_pos == ClockPos::TopRight;
-            let reserve = if clock_here { 340.0 } else { 220.0 };
+            // Справа живут кружки окна и часы с именем — оставляем для них место.
+            let reserve = (if clock_here { 340.0 } else { 220.0 }) + 84.0;
             let resp = ui.add_sized(
                 [(ui.available_width() - reserve).max(120.0), 36.0],
                 egui::TextEdit::singleline(&mut self.search)
@@ -1837,6 +1800,58 @@ impl App {
                 self.fire_search();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // «Светофор» в правом верхнем углу — появляется при наведении наверх.
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(84.0, 36.0), Sense::hover());
+                let a = self.title_alpha.clamp(0.0, 1.0);
+                if a > 0.01 {
+                    let tint = |c: egui::Color32| {
+                        egui::Color32::from_rgba_unmultiplied(
+                            c.r(),
+                            c.g(),
+                            c.b(),
+                            (255.0 * a) as u8,
+                        )
+                    };
+                    let glyph_col = egui::Color32::from_rgba_unmultiplied(
+                        0x3a,
+                        0x22,
+                        0x1e,
+                        (200.0 * a) as u8,
+                    );
+                    let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let dots = [
+                        (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
+                        (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "–"),
+                        (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "+"),
+                    ];
+                    for (i, (col, glyph)) in dots.iter().enumerate() {
+                        let center = egui::pos2(
+                            bar.right() - 16.0 - (2 - i) as f32 * 20.0,
+                            bar.center().y,
+                        );
+                        let rect = Rect::from_center_size(center, Vec2::splat(18.0));
+                        let resp =
+                            ui.interact(rect, egui::Id::new(("traffic", i)), Sense::click());
+                        ui.painter().circle_filled(center, 6.0, tint(*col));
+                        if resp.hovered() {
+                            ui.painter().text(
+                                center,
+                                Align2::CENTER_CENTER,
+                                glyph,
+                                FontId::proportional(11.0),
+                                glyph_col,
+                            );
+                        }
+                        if resp.clicked() {
+                            ui.ctx().send_viewport_cmd(match i {
+                                0 => egui::ViewportCommand::Close,
+                                1 => egui::ViewportCommand::Minimized(true),
+                                _ => egui::ViewportCommand::Maximized(!maximized),
+                            });
+                        }
+                    }
+                }
+                ui.add_space(6.0);
                 if clock_here {
                     let (r, _) =
                         ui.allocate_exact_size(Vec2::new(128.0, 36.0), Sense::hover());
