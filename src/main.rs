@@ -373,6 +373,8 @@ struct App {
     /// Устройства Spotify и открыт ли список выбора устройства.
     devices: Vec<api::Device>,
     dev_open: bool,
+    /// Открыт «звоночек» справа сверху: выпадающий список новых треков.
+    bell_open: bool,
 
     key_input: String,
     device_id: Option<String>,
@@ -527,6 +529,7 @@ impl App {
             mini_fresh: false,
             devices: Vec::new(),
             dev_open: false,
+            bell_open: false,
             key_input: String::new(),
             device_id: None,
             last_poll: Instant::now(),
@@ -1857,6 +1860,7 @@ impl App {
             .show(ctx, |ui| self.content(ui));
 
         self.toast_ui(ctx);
+        self.bell_ui(ctx);
         self.window_chrome(ctx);
     }
 
@@ -2464,6 +2468,77 @@ impl App {
             });
     }
 
+    /// Звоночек справа сверху: список новых (последних прослушанных) треков.
+    fn bell_ui(&mut self, ctx: &egui::Context) {
+        if !self.bell_open {
+            return;
+        }
+        let mut open = true;
+        let mut play: Option<String> = None;
+        let items = self.recent.iter().take(10).cloned().collect::<Vec<_>>();
+        let area = egui::Area::new(egui::Id::new("bell_menu"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-28.0, 68.0))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(260.0);
+                        ui.label(RichText::new("Новые треки").size(11.5).color(MUT));
+                        ui.add_space(6.0);
+                        if items.is_empty() {
+                            ui.label(
+                                RichText::new("Пока пусто: включи что-нибудь — трек появится здесь.")
+                                    .size(12.5)
+                                    .color(MUT),
+                            );
+                        }
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for t in &items {
+                            let b = egui::Button::new(
+                                RichText::new(format!("{} — {}", t.name, t.artists))
+                                    .size(12.5)
+                                    .color(TXT),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .corner_radius(6)
+                            .min_size(Vec2::new(236.0, 26.0));
+                            if ui.add(b).clicked() {
+                                play = Some(t.uri.clone());
+                            }
+                        }
+                    });
+            });
+        let rect = area.response.rect;
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            let inside = ctx
+                .input(|i| i.pointer.interact_pos())
+                .map(|p| rect.contains(p))
+                .unwrap_or(false);
+            if !inside {
+                open = false;
+            }
+        }
+        if let Some(uri) = play {
+            if let Some(d) = self.device_id.clone() {
+                self.ctrl(api::Req::Play {
+                    device: d,
+                    uris: Some(vec![uri]),
+                    context: None,
+                    offset_pos: None,
+                    offset_uri: None,
+                });
+                self.poll_soon();
+                self.toast("Играю новый трек");
+            }
+            open = false;
+        }
+        self.bell_open = open;
+    }
+
     fn topbar(&mut self, ui: &mut egui::Ui) {
         // Пустые места панели тоже тащат окно (виджеты поверх получают клик первыми).
         self.drag_window(ui, "top_drag");
@@ -2486,7 +2561,7 @@ impl App {
             let clock_here =
                 self.settings.clock && self.settings.clock_pos == ClockPos::TopRight;
             // Справа живут кружки окна и часы с именем — оставляем для них место.
-            let reserve = (if clock_here { 340.0 } else { 220.0 }) + 84.0 + 118.0;
+            let reserve = (if clock_here { 340.0 } else { 220.0 }) + 84.0 + 44.0;
             let resp = ui.add_sized(
                 [(ui.available_width() - reserve).max(120.0), 36.0],
                 egui::TextEdit::singleline(&mut self.search)
@@ -2564,18 +2639,16 @@ impl App {
                 }
                 ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
                 ui.add_space(6.0);
-                let new_btn = egui::Button::new(
-                    RichText::new("Что нового").size(12.5).color(TXT),
-                )
-                .fill(CARD)
-                .corner_radius(8)
-                .min_size(Vec2::new(96.0, 27.0));
-                if ui
-                    .add(new_btn)
-                    .on_hover_text("Что изменилось в spotylite")
+                // Звоночек: новые треки. Страница «Что нового» переехала
+                // вниз настроек.
+                if icon_btn_state(ui, 30.0, Icon::Bell, self.bell_open)
+                    .on_hover_text("Новые треки")
                     .clicked()
                 {
-                    self.navigate(View::New);
+                    self.bell_open = !self.bell_open;
+                    if self.bell_open {
+                        self.refresh_recent();
+                    }
                 }
             });
         });
@@ -4006,6 +4079,34 @@ impl App {
                             .changed();
                     }
                 });
+
+                head(ui, "О ПРОГРАММЕ");
+                ui.horizontal(|ui| {
+                    let new_btn = egui::Button::new(
+                        RichText::new("Что нового").size(13.0).color(TXT),
+                    )
+                    .fill(CARD)
+                    .corner_radius(8)
+                    .min_size(Vec2::new(120.0, 28.0));
+                    if ui
+                        .add(new_btn)
+                        .on_hover_text("История версий spotylite")
+                        .clicked()
+                    {
+                        self.navigate(View::New);
+                    }
+                    ui.add_space(8.0);
+                    // Иконка гитхаба: открывает страницу автора в браузере.
+                    if icon_btn(ui, 26.0, Icon::GitHub)
+                        .on_hover_text("Мой GitHub")
+                        .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl {
+                            url: "https://github.com/Tynfolz".to_string(),
+                            new_tab: true,
+                        });
+                    }
+                });
             });
 
         if changed {
@@ -5194,33 +5295,6 @@ impl App {
                                 self.refresh_queue();
                             }
                         }
-                        ui.add_space(6.0);
-                        let ly = icon_btn_state(
-                            ui,
-                            30.0,
-                            Icon::Lyrics,
-                            self.queue_open && self.panel == PanelTab::Lyrics,
-                        );
-                        if ly
-                            .on_hover_text("Текст песни")
-                            .clicked()
-                        {
-                            if self.queue_open && self.panel == PanelTab::Lyrics {
-                                self.queue_open = false;
-                            } else {
-                                self.queue_open = true;
-                                self.panel = PanelTab::Lyrics;
-                                self.refresh_lyrics();
-                            }
-                        }
-                        ui.add_space(6.0);
-                        let mini = icon_btn_state(ui, 30.0, Icon::Mini, self.mini_open);
-                        if mini
-                            .on_hover_text("Мини-плеер поверх всех окон (Ctrl+M)")
-                            .clicked()
-                        {
-                            self.toggle_mini();
-                        }
                     },
                 );
                 ui.add_space(gap);
@@ -5351,6 +5425,30 @@ impl App {
                     .find(|d| Some(d.id.as_str()) == self.device_id.as_deref())
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| "не выбрано".to_string());
+                let ly = icon_btn_state(
+                    ui,
+                    30.0,
+                    Icon::Lyrics,
+                    self.queue_open && self.panel == PanelTab::Lyrics,
+                );
+                if ly.on_hover_text("Текст песни").clicked() {
+                    if self.queue_open && self.panel == PanelTab::Lyrics {
+                        self.queue_open = false;
+                    } else {
+                        self.queue_open = true;
+                        self.panel = PanelTab::Lyrics;
+                        self.refresh_lyrics();
+                    }
+                }
+                ui.add_space(6.0);
+                let mini = icon_btn_state(ui, 30.0, Icon::Mini, self.mini_open);
+                if mini
+                    .on_hover_text("Мини-плеер поверх всех окон (Ctrl+M)")
+                    .clicked()
+                {
+                    self.toggle_mini();
+                }
+                ui.add_space(6.0);
                 if icon_btn_state(ui, 24.0, Icon::Device, self.dev_open)
                     .on_hover_text(format!("Слушать на устройстве: {cur_name}"))
                     .clicked()
@@ -5607,6 +5705,10 @@ enum Icon {
     Mini,
     /// Выбор устройства: монитор и телефон.
     Device,
+    /// Звоночек: колокол.
+    Bell,
+    /// Гитхаб: кошачий силуэт (упрощённый).
+    GitHub,
     /// Динамик: 0 — выключен, 1 — тихо, 2 — громко.
     Volume(u8),
 }
@@ -5797,6 +5899,52 @@ fn icon_btn_state(
                 CornerRadius::same(3),
                 w,
                 egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Bell => {
+            let col = if active {
+                ACCENT
+            } else if resp.hovered() {
+                TXT
+            } else {
+                MUT
+            };
+            // корпус колокола: дуга купола с раструбом снизу (выпуклый контур)
+            let r = size * 0.28;
+            let mut pts = vec![egui::pos2(c.x - r * 1.3, c.y + r * 0.85)];
+            for k in 0..=14 {
+                let a = std::f32::consts::PI + std::f32::consts::PI * (k as f32 / 14.0);
+                pts.push(egui::pos2(c.x + r * a.cos(), c.y + r * 0.25 + r * a.sin()));
+            }
+            pts.push(egui::pos2(c.x + r * 1.3, c.y + r * 0.85));
+            p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+            // язычок
+            p.circle_filled(egui::pos2(c.x, c.y + r * 1.12), size * 0.08, col);
+        }
+        Icon::GitHub => {
+            let col = if resp.hovered() { TXT } else { MUT };
+            // упрощённый силуэт Octocat: круглая голова с ушками
+            let r = size * 0.30;
+            p.add(egui::Shape::circle_filled(c, r, col));
+            let ear = size * 0.11;
+            for dx in [-0.55_f32, 0.55] {
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(c.x + size * dx - ear, c.y - r * 0.72),
+                        egui::pos2(c.x + size * dx + ear, c.y - r * 0.72),
+                        egui::pos2(c.x + size * dx, c.y - r * 1.55),
+                    ],
+                    col,
+                    Stroke::NONE,
+                ));
+            }
+            // хвостик снизу
+            p.line_segment(
+                [
+                    egui::pos2(c.x + r * 0.2, c.y + r * 0.9),
+                    egui::pos2(c.x + r * 1.1, c.y + r * 1.6),
+                ],
+                Stroke::new(1.6_f32, col),
             );
         }
         Icon::Volume(level) => {
