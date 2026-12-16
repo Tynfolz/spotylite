@@ -42,9 +42,82 @@ pub struct Track {
     /// id первого исполнителя — чтобы открыть его страницу по клику.
     #[serde(default)]
     pub artist_id: Option<String>,
+    /// Названия исполнителей по отдельности (в порядке Spotify) — чтобы
+    /// кликабельно было каждое имя, а не только первое.
+    #[serde(default)]
+    pub artist_names: Vec<String>,
+    /// id исполнителей в том же порядке, что и `artist_names`.
+    #[serde(default)]
+    pub artist_ids: Vec<String>,
+    /// id альбома Spotify (если известен) — для перехода к релизу.
+    #[serde(default)]
+    pub album_id: Option<String>,
     /// Трек помечен как «18+» (в Spotify — explicit).
     #[serde(default)]
     pub explicit: bool,
+}
+
+impl Track {
+    /// Пары «имя, id» для каждого исполнителя. Старые кэши без отдельных
+    /// массивов разбираются по строке `artists` (id — только у первого).
+    pub fn artist_list(&self) -> Vec<(String, String)> {
+        if !self.artist_names.is_empty() && self.artist_names.len() == self.artist_ids.len() {
+            return self
+                .artist_names
+                .iter()
+                .cloned()
+                .zip(self.artist_ids.iter().cloned())
+                .filter(|(n, _)| !n.trim().is_empty())
+                .collect();
+        }
+        let names: Vec<String> = self
+            .artists
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !self.artist_ids.is_empty() && self.artist_ids.len() == names.len() {
+            return names.into_iter().zip(self.artist_ids.iter().cloned()).collect();
+        }
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let id = if i == 0 {
+                    self.artist_id.clone().unwrap_or_default()
+                } else {
+                    self.artist_ids.get(i).cloned().unwrap_or_default()
+                };
+                (n, id)
+            })
+            .collect()
+    }
+}
+
+/// Новый релиз (альбом, сингл, EP) для выпадающего меню «звоночка».
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct NewRelease {
+    pub name: String,
+    /// Основной исполнитель — по нему открывается/фильтруется релиз.
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub artist_id: String,
+    /// Все исполнители строкой для показа в списке.
+    #[serde(default)]
+    pub artists: String,
+    /// id релиза в Spotify; пустой — релиз собран локально из «Любимых».
+    #[serde(default)]
+    pub album_id: String,
+    pub image: Option<String>,
+    /// «Альбом», «Сингл», «EP».
+    #[serde(default)]
+    pub kind: String,
+    /// Дата выхода `YYYY-MM-DD` (иногда только год).
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub year: Option<u16>,
 }
 
 /// Релиз исполнителя (альбом, сингл, сборник) в его дискографии.
@@ -200,6 +273,8 @@ pub enum Req {
     },
     /// Недавно прослушанные треки.
     Recent,
+    /// Новые релизы (альбомы и синглы) для звоночка.
+    NewReleases,
     /// Переключить воспроизведение на выбранное устройство.
     Transfer(String),
     Play {
@@ -250,6 +325,8 @@ pub enum Evt {
     Lyrics(Lyrics),
     /// Недавно прослушанные треки.
     Recent(Vec<Track>),
+    /// Новые релизы (альбомы и синглы) для звоночка.
+    NewReleases(Vec<NewRelease>),
     /// Похожий трек поставлен в очередь (для подсказки в интерфейсе).
     Queued(Track),
     /// Плейлист создан — интерфейс сразу добавляет его в список.
@@ -261,16 +338,29 @@ fn track_from(v: &serde_json::Value) -> Option<Track> {
     if !uri.starts_with("spotify:track:") {
         return None;
     }
-    let artists = v
-        .get("artists")
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
+    let (artists, artist_names, artist_ids) = match v.get("artists").and_then(|a| a.as_array()) {
+        Some(a) => {
+            let mut names: Vec<String> = Vec::new();
+            let mut ids: Vec<String> = Vec::new();
+            for x in a {
+                let Some(n) = x.get("name").and_then(|n| n.as_str()) else {
+                    continue;
+                };
+                if n.trim().is_empty() {
+                    continue;
+                }
+                names.push(n.to_string());
+                ids.push(
+                    x.get("id")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                );
+            }
+            (names.join(", "), names, ids)
+        }
+        None => (String::new(), Vec::new(), Vec::new()),
+    };
     let images = v
         .get("album")
         .and_then(|a| a.get("images"))
@@ -285,12 +375,12 @@ fn track_from(v: &serde_json::Value) -> Option<Track> {
         .and_then(|x| x.get("url"))
         .and_then(|u| u.as_str())
         .map(String::from);
-    let artist_id = v
-        .get("artists")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.get("id"))
+    let artist_id = artist_ids.first().filter(|s| !s.is_empty()).cloned();
+    let album_id = v
+        .get("album")
+        .and_then(|a| a.get("id"))
         .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
         .map(String::from);
     Some(Track {
         uri,
@@ -312,6 +402,9 @@ fn track_from(v: &serde_json::Value) -> Option<Track> {
             .and_then(|d| d.get(..4))
             .and_then(|y| y.parse::<u16>().ok()),
         artist_id,
+        artist_names,
+        artist_ids,
+        album_id,
         explicit: v.get("explicit").and_then(|x| x.as_bool()).unwrap_or(false),
     })
 }
@@ -375,13 +468,13 @@ fn album_from(v: &serde_json::Value) -> Option<Album> {
     })
 }
 
-/// Есть ли исполнитель среди перечисленных через запятую имён.
+/// Есть ли исполнитель среди перечисленных имён.
 fn has_artist(t: &Track, artist: &str) -> bool {
     let a = artist.trim().to_lowercase();
     !a.is_empty()
-        && t.artists
-            .split(',')
-            .any(|x| x.trim().to_lowercase() == a)
+        && t.artist_list()
+            .iter()
+            .any(|(n, _)| n.trim().to_lowercase() == a)
 }
 
 /// Локальная страница исполнителя: только то, что уже есть в кэше
@@ -512,27 +605,47 @@ fn soloist_item_track(item: &serde_json::Value) -> Option<Track> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // В Soloist исполнители, альбом и длительность лежат внутри `decorations`
-    // (а не в корне item) — иначе в миксах не было бы ни имён, ни времени.
+    // В Soloist у исполнителя есть uri вида spotify:artist:<id> — берём id.
     let dec = item.get("decorations").unwrap_or(item);
-    let artists = dec
-        .get("creators")
-        .and_then(|c| c.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| {
-                    x.pointer("/entity/decorations/identity/name")
-                        .and_then(|n| n.as_str())
+    let mut artist_names: Vec<String> = Vec::new();
+    let mut artist_ids: Vec<String> = Vec::new();
+    if let Some(arr) = dec.get("creators").and_then(|c| c.as_array()) {
+        for x in arr {
+            let Some(n) = x
+                .pointer("/entity/decorations/identity/name")
+                .and_then(|n| n.as_str())
+            else {
+                continue;
+            };
+            if n.trim().is_empty() {
+                continue;
+            }
+            let id = x
+                .pointer("/entity/uri")
+                .and_then(|u| u.as_str())
+                .and_then(|u| u.strip_prefix("spotify:artist:"))
+                .or_else(|| {
+                    x.pointer("/entity/id")
+                        .and_then(|u| u.as_str())
+                        .and_then(|u| u.strip_prefix("spotify:artist:"))
                 })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default();
+                .unwrap_or("")
+                .to_string();
+            artist_names.push(n.to_string());
+            artist_ids.push(id);
+        }
+    }
+    let artists = artist_names.join(", ");
     let album = dec
         .pointer("/parent/entity/decorations/identity/name")
         .and_then(|n| n.as_str())
         .unwrap_or("")
         .to_string();
+    let album_id = dec
+        .pointer("/parent/entity/uri")
+        .and_then(|u| u.as_str())
+        .and_then(|u| u.strip_prefix("spotify:album:"))
+        .map(String::from);
     let covers = item
         .pointer("/decorations/visual_identity/cover")
         .and_then(|c| c.as_array());
@@ -548,15 +661,7 @@ fn soloist_item_track(item: &serde_json::Value) -> Option<Track> {
     let image_big = pick("xlarge")
         .or_else(|| pick("large"))
         .or_else(|| image.clone());
-    // В Soloist у исполнителя есть uri вида spotify:artist:<id> — берём id.
-    let artist_id = dec
-        .get("creators")
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.pointer("/entity/uri").or_else(|| x.pointer("/entity/id")))
-        .and_then(|u| u.as_str())
-        .and_then(|u| u.strip_prefix("spotify:artist:"))
-        .map(String::from);
+    let artist_id = artist_ids.first().filter(|s| !s.is_empty()).cloned();
     Some(Track {
         uri,
         name,
@@ -571,6 +676,9 @@ fn soloist_item_track(item: &serde_json::Value) -> Option<Track> {
             .unwrap_or(0) as u32,
         release_year: None,
         artist_id,
+        artist_names,
+        artist_ids,
+        album_id,
         explicit: false,
     })
 }
@@ -1367,6 +1475,39 @@ impl Api {
     /// Страница исполнителя: шапка, популярные треки и релизы.
     /// Треки релизов здесь не запрашиваются — только при открытии релиза.
     fn artist_page(&self, id: &str, name: &str) -> Artist {
+        // У старых треков из кэша есть id только первого исполнителя.
+        // Для остальных ищем того же артиста в кэше страниц, а затем в Spotify.
+        let mut resolved = id.to_string();
+        let mut cached_any: Option<Artist> = None;
+        if resolved.is_empty() && !name.trim().is_empty() {
+            if let Some((age, a)) = find_cached_artist(name) {
+                if !a.id.is_empty() {
+                    resolved = a.id.clone();
+                }
+                if age < 24 * 3600 {
+                    eprintln!("[cache] исполнитель {name} (по имени, {age} с)");
+                    return a;
+                }
+                cached_any = Some(a);
+            }
+        }
+        if resolved.is_empty() && !name.trim().is_empty() {
+            let q = urlencoding::encode(name.trim());
+            if let Ok(v) = self.get(&format!("/search?q={q}&type=artist&limit=1")) {
+                if let Some(a) = v
+                    .pointer("/artists/items")
+                    .and_then(|i| i.as_array())
+                    .and_then(|a| a.first())
+                {
+                    let fid = a.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let fname = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    if !fid.is_empty() && fname.eq_ignore_ascii_case(name.trim()) {
+                        resolved = fid.to_string();
+                    }
+                }
+            }
+        }
+        let id = resolved.as_str();
         let key = format!("artist_{id}");
         if !id.is_empty() {
             if let Some((age, a)) = cache_load::<Artist>(&key) {
@@ -1500,7 +1641,7 @@ impl Api {
         } else {
             // Spotify недоступен из региона — показываем то, что есть в
             // библиотеке, чтобы страница не была пустой.
-            a = local_artist(id, name);
+            a = cached_any.unwrap_or_else(|| local_artist(id, name));
         }
         a
     }
@@ -1577,12 +1718,402 @@ fn rand_index(len: usize) -> usize {
     (x as usize) % len.max(1)
 }
 
+/// Ищет исполнителя в закэшированных страницах `artist_*.json` по имени —
+/// для вторых/третьих артистов из старых треков, где id не сохранился.
+fn find_cached_artist(name: &str) -> Option<(u64, Artist)> {
+    let want = norm_key(name);
+    if want.is_empty() {
+        return None;
+    }
+    let dir = cache_path("artist_x").parent()?.to_path_buf();
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, Artist)> = None;
+    for ent in rd.flatten() {
+        let fname = ent.file_name().to_string_lossy().to_string();
+        let Some(rest) = fname
+            .strip_prefix("artist_")
+            .and_then(|s| s.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Some((age, a)) = cache_load::<Artist>(&format!("artist_{rest}")) else {
+            continue;
+        };
+        if norm_key(&a.name) != want {
+            continue;
+        }
+        if best.as_ref().map(|(ba, _)| age < *ba).unwrap_or(true) {
+            best = Some((age, a));
+        }
+    }
+    best
+}
+
+/// Нормализует название для сравнения (регистр, пунктуация, пробелы).
+fn norm_key(s: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            space = false;
+        } else if !out.is_empty() && !space {
+            out.push(' ');
+            space = true;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u32, d as u32)
+}
+
+fn current_year() -> u16 {
+    let days = (now_secs() / 86_400) as i64;
+    civil_from_days(days).0 as u16
+}
+
+fn date_days_ago(days_ago: u64) -> String {
+    let days = (now_secs() / 86_400).saturating_sub(days_ago) as i64;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn deezer_kind(t: &str) -> &'static str {
+    match t {
+        "single" => "Сингл",
+        "ep" => "EP",
+        "compile" => "Сборник",
+        "album" => "Альбом",
+        _ => "",
+    }
+}
+
+fn deezer_get(cl: &reqwest::blocking::Client, url: &str) -> Option<serde_json::Value> {
+    let resp = cl
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .header("User-Agent", "MoyPleer/1.0 (https://github.com/Tynfolz)")
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    resp.json::<serde_json::Value>().ok()
+}
+
+/// Вид релиза и дата выхода по Deezer (Spotify Web API из России недоступен).
+/// Возвращает («Альбом»/«Сингл»/«EP»/«Сборник», `YYYY-MM-DD` или пусто).
+fn deezer_meta(
+    cl: &reqwest::blocking::Client,
+    artist: &str,
+    title: &str,
+) -> Option<(String, String)> {
+    let query = format!("{artist} {title}");
+    let q = urlencoding::encode(&query);
+    let v = deezer_get(
+        cl,
+        &format!("https://api.deezer.com/search/album?q={q}&limit=8"),
+    )?;
+    let want_t = norm_key(title);
+    let want_a = norm_key(artist);
+    let mut pick: Option<(u64, String)> = None;
+    let mut fallback: Option<(u64, String)> = None;
+    if let Some(items) = v.get("data").and_then(|d| d.as_array()) {
+        for it in items {
+            let t = it.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            if norm_key(t) != want_t {
+                continue;
+            }
+            let a = it
+                .pointer("/artist/name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let id = it.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+            if id == 0 {
+                continue;
+            }
+            let rk = it
+                .get("record_type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if norm_key(a) == want_a {
+                pick = Some((id, rk));
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some((id, rk));
+            }
+        }
+    }
+    let (id, search_kind) = pick.or(fallback)?;
+    let detail = deezer_get(cl, &format!("https://api.deezer.com/album/{id}"));
+    let (kind, date) = match detail {
+        Some(d) => (
+            deezer_kind(d.get("record_type").and_then(|x| x.as_str()).unwrap_or(""))
+                .to_string(),
+            d.get("release_date")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ),
+        None => (deezer_kind(&search_kind).to_string(), String::new()),
+    };
+    if kind.is_empty() {
+        return None;
+    }
+    Some((kind, date))
+}
+
+/// Собирает новые релизы (альбомы, синглы, EP) текущего года: то, что уже
+/// есть в «Любимых» и в кэше страниц исполнителей, плюс вид/дата из Deezer.
+fn build_new_releases(cl: &reqwest::blocking::Client) -> Vec<NewRelease> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    struct Cand {
+        rel: NewRelease,
+        count: u32,
+    }
+
+    let now_year = current_year();
+    let cutoff = date_days_ago(365);
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    // 1) Релизы текущего года, треки которых есть в «Любимых».
+    if let Some((_, liked)) = cache_load::<Vec<Track>>("liked") {
+        for t in liked {
+            let Some(y) = t.release_year else { continue };
+            if y < now_year || t.album.trim().is_empty() {
+                continue;
+            }
+            let arts = t.artist_list();
+            let primary = arts
+                .first()
+                .map(|(n, _)| n.clone())
+                .unwrap_or_else(|| t.artists.clone());
+            if primary.trim().is_empty() {
+                continue;
+            }
+            let pid = arts
+                .first()
+                .map(|(_, id)| id.clone())
+                .unwrap_or_default();
+            let key = format!("{}|{}", norm_key(&t.album), norm_key(&primary));
+            if let Some(&i) = keys.get(&key) {
+                let c = &mut cands[i];
+                c.count += 1;
+                if c.rel.album_id.is_empty() {
+                    c.rel.album_id = t.album_id.clone().unwrap_or_default();
+                }
+                if c.rel.artist_id.is_empty() {
+                    c.rel.artist_id = pid;
+                }
+                if c.rel.image.is_none() {
+                    c.rel.image = t.image_big.clone().or_else(|| t.image.clone());
+                }
+            } else {
+                keys.insert(key, cands.len());
+                cands.push(Cand {
+                    rel: NewRelease {
+                        name: t.album.clone(),
+                        artist: primary.clone(),
+                        artist_id: pid,
+                        artists: if t.artists.is_empty() {
+                            primary
+                        } else {
+                            t.artists.clone()
+                        },
+                        album_id: t.album_id.clone().unwrap_or_default(),
+                        image: t.image_big.clone().or_else(|| t.image.clone()),
+                        kind: String::new(),
+                        date: format!("{y}"),
+                        year: Some(y),
+                    },
+                    count: 1,
+                });
+            }
+        }
+    }
+
+    // 2) Релизы из закэшированных страниц исполнителей (там есть id Spotify).
+    if let Some(dir) = cache_path("new_releases").parent().map(|p| p.to_path_buf()) {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_string();
+                let Some(rest) = fname
+                    .strip_prefix("artist_")
+                    .and_then(|s| s.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                let Some((_, a)) = cache_load::<Artist>(&format!("artist_{rest}")) else {
+                    continue;
+                };
+                if a.name.trim().is_empty() {
+                    continue;
+                }
+                for al in a.albums {
+                    let Some(y) = al.year else { continue };
+                    if y < now_year || al.name.trim().is_empty() {
+                        continue;
+                    }
+                    let key = format!("{}|{}", norm_key(&al.name), norm_key(&a.name));
+                    if let Some(&i) = keys.get(&key) {
+                        let c = &mut cands[i];
+                        if !al.id.is_empty() {
+                            c.rel.album_id = al.id.clone();
+                        }
+                        if !al.kind.is_empty() {
+                            c.rel.kind = al.kind.clone();
+                        }
+                        if c.rel.image.is_none() {
+                            c.rel.image = al.image.clone();
+                        }
+                        if c.rel.artist_id.is_empty() {
+                            c.rel.artist_id = a.id.clone();
+                        }
+                        c.rel.year = Some(y);
+                    } else {
+                        keys.insert(key, cands.len());
+                        cands.push(Cand {
+                            rel: NewRelease {
+                                name: al.name.clone(),
+                                artist: a.name.clone(),
+                                artist_id: a.id.clone(),
+                                artists: a.name.clone(),
+                                album_id: al.id.clone(),
+                                image: al.image.clone(),
+                                kind: al.kind.clone(),
+                                date: format!("{y}"),
+                                year: Some(y),
+                            },
+                            count: al.total.max(1),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Сначала альбомы года, затем синглы; слишком длинный хвост не тянем.
+    cands.sort_by(|a, b| {
+        b.rel
+            .year
+            .cmp(&a.rel.year)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.rel.name.cmp(&b.rel.name))
+    });
+    cands.truncate(120);
+
+    // Вид и точная дата выхода — из Deezer (несколько потоков, чтобы быстро).
+    let metas: Vec<StdMutex<Option<(String, String)>>> = (0..cands.len())
+        .map(|_| StdMutex::new(None))
+        .collect();
+    {
+        let next = AtomicUsize::new(0);
+        let threads = cands.len().clamp(1, 6);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let cl = cl.clone();
+                let metas = &metas;
+                let cands_ref = &cands;
+                let next = &next;
+                scope.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= cands_ref.len() {
+                        break;
+                    }
+                    let r = &cands_ref[i].rel;
+                    if let Some(m) = deezer_meta(&cl, &r.artist, &r.name) {
+                        if let Ok(mut slot) = metas[i].lock() {
+                            *slot = Some(m);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut out: Vec<NewRelease> = Vec::new();
+    for (i, c) in cands.into_iter().enumerate() {
+        let mut r = c.rel;
+        let meta = metas[i].lock().ok().and_then(|g| g.clone());
+        if let Some((kind, date)) = meta {
+            if !kind.is_empty() {
+                r.kind = kind;
+            }
+            if date.len() >= 10 && date.as_str() >= cutoff.as_str() {
+                r.date = date;
+            }
+        }
+        if r.kind.is_empty() {
+            r.kind = if c.count <= 2 {
+                "Сингл".to_string()
+            } else {
+                "Альбом".to_string()
+            };
+        }
+        if r.kind == "Сборник" {
+            continue;
+        }
+        // Если точной даты нет, оставляем только релизы текущего года.
+        if r.date.len() == 4 && r.date.as_str() < format!("{now_year}").as_str() {
+            continue;
+        }
+        if r.date.len() >= 10 && r.date.as_str() < cutoff.as_str() {
+            continue;
+        }
+        out.push(r);
+    }
+    out.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| b.album_id.is_empty().cmp(&a.album_id.is_empty()))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    // Один и тот же релиз мог прийти от разных исполнителей (саундтреки,
+    // сборники) — оставляем одну карточку на название и месяц выхода.
+    let mut seen_rel: std::collections::HashSet<String> = std::collections::HashSet::new();
+    out.retain(|r| {
+        let month = if r.date.len() >= 7 {
+            &r.date[..7]
+        } else {
+            r.date.as_str()
+        };
+        seen_rel.insert(format!("{}|{}", norm_key(&r.name), month))
+    });
+    out.truncate(60);
+    out
+}
+
+/// Новые релизы из дискового кэша — чтобы меню звоночка открывалось сразу.
+pub fn cached_new_releases() -> Vec<NewRelease> {
+    cache_load::<Vec<NewRelease>>("new_releases")
+        .map(|(_, l)| l)
+        .unwrap_or_default()
+}
+
 pub fn spawn(
     tokens: Arc<Mutex<Tokens>>,
     rx: Receiver<Req>,
     tx: Sender<Evt>,
     ctx: egui::Context,
-) {    std::thread::spawn(move || {
+) {
+    std::thread::spawn(move || {
         let api = Api {
             cl: crate::net::client(Duration::from_secs(25)),
             tokens,
@@ -2202,6 +2733,26 @@ pub fn spawn(
                     &album,
                     duration_ms,
                 ))),
+                Req::NewReleases => {
+                    // Свежий кэш — без запросов к сети.
+                    if let Some((age, list)) = cache_load::<Vec<NewRelease>>("new_releases") {
+                        if age < 6 * 3600 {
+                            eprintln!("[cache] новые релизы ({} шт., {age} с)", list.len());
+                            if tx.send(Evt::NewReleases(list)).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    }
+                    let cl = crate::net::client(Duration::from_secs(10));
+                    let list = build_new_releases(&cl);
+                    eprintln!("[new] новых релизов: {}", list.len());
+                    if !list.is_empty() {
+                        cache_save("new_releases", &list);
+                    }
+                    Some(Evt::NewReleases(list))
+                }
                 Req::Recent => api
                     .request(
                         reqwest::Method::GET,

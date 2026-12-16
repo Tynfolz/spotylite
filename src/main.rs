@@ -38,7 +38,8 @@ const CHANGELOG: &[(&str, &str, &[&str])] = &[
         "0.1.4",
         "сейчас",
         &[
-            "Звоночек в верхней панели: последние треки, клик — включить.",
+            "Звоночек в верхней панели: новые релизы — свежие альбомы, синглы и EP, клик открывает релиз.",
+            "Клик по любому исполнителю под треком открывает именно его, а не первого.",
             "Раздел «О программе» в настройках: «Что нового» и ссылка на GitHub.",
             "Своя сортировка у каждого плейлиста: запоминается и не сбрасывается.",
             "Поиск по названию, исполнителю и альбому внутри плейлиста.",
@@ -375,10 +376,15 @@ struct App {
     /// Устройства Spotify и открыт ли список выбора устройства.
     devices: Vec<api::Device>,
     dev_open: bool,
-    /// Открыт «звоночек» справа сверху: выпадающий список новых треков.
+    /// Открыт «звоночек» справа сверху: выпадающий список новых релизов.
     bell_open: bool,
     /// Прямоугольник кнопки-звоночка: клик по нему не должен закрывать меню.
     bell_btn_rect: Option<Rect>,
+    /// Новые релизы (альбомы, синглы, EP) для звоночка.
+    new_releases: Vec<api::NewRelease>,
+    new_releases_loading: bool,
+    /// Когда релизы последний раз получены — чтобы не дёргать сеть часто.
+    new_releases_at: Option<Instant>,
 
     key_input: String,
     device_id: Option<String>,
@@ -406,6 +412,9 @@ struct App {
     history: Vec<View>,
     /// Загруженная страница исполнителя (шапка, топ, релизы).
     artist: Option<api::Artist>,
+    /// Данные релиза, открытого из звоночка, — чтобы шапка релиза
+    /// (обложка, исполнитель, год) была видна ещё до загрузки треков.
+    album_release: Option<api::NewRelease>,
     tracks: Vec<api::Track>,
     playing_list: Vec<api::Track>,
 
@@ -489,6 +498,7 @@ impl App {
         let (_, pl_rx) = channel();
         let (queue_tx, queue_rx) = channel();
         let tokens = Arc::new(Mutex::new(oauth::Tokens::default()));
+        let new_releases = api::cached_new_releases();
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             screen: Screen::Login,
@@ -528,6 +538,9 @@ impl App {
             dev_open: false,
             bell_open: false,
             bell_btn_rect: None,
+            new_releases,
+            new_releases_loading: false,
+            new_releases_at: None,
             key_input: String::new(),
             device_id: None,
             last_poll: Instant::now(),
@@ -544,6 +557,7 @@ impl App {
             view: View::Home,
             history: Vec::new(),
             artist: None,
+            album_release: None,
             tracks: Vec::new(),
             playing_list: Vec::new(),
             search: String::new(),
@@ -840,6 +854,8 @@ impl App {
     fn open_view(&mut self, v: View) {
         self.err = None;
         self.loading = true;
+        // Данные релиза из звоночка живут только до следующего перехода.
+        let pending_release = self.album_release.take();
         match v {
             View::Home => {
                 self.view = View::Home;
@@ -893,12 +909,17 @@ impl App {
                 self.sreq(api::Req::Artist { id, name });
             }
             View::Album(id, name) => {
+                self.album_release = pending_release.filter(|m| {
+                    (!m.album_id.is_empty() && m.album_id == id)
+                        || (m.album_id.is_empty() && m.name.eq_ignore_ascii_case(&name))
+                });
                 // Для локального релиза (без id) нужно знать исполнителя,
                 // чтобы отфильтровать нужные треки из библиотеки.
                 let artist = self
                     .artist
                     .as_ref()
                     .map(|a| a.name.clone())
+                    .or_else(|| self.album_release.as_ref().map(|m| m.artist.clone()))
                     .or_else(|| {
                         self.tracks
                             .first()
@@ -1152,6 +1173,14 @@ impl App {
                 api::Evt::Error(e) => {
                     self.liked_busy = false;
                     self.err = Some(e);
+                }
+                api::Evt::NewReleases(list) => {
+                    for r in &list {
+                        self.want_image(r.image.clone());
+                    }
+                    self.new_releases = list;
+                    self.new_releases_loading = false;
+                    self.new_releases_at = Some(Instant::now());
                 }
                 _ => {}
             }
@@ -2422,14 +2451,32 @@ impl App {
             });
     }
 
-    /// Звоночек справа сверху: список новых (последних прослушанных) треков.
+    /// Запрашивает свежие релизы для звоночка (не чаще раза в 10 минут).
+    fn refresh_new_releases(&mut self) {
+        if self.new_releases_loading {
+            return;
+        }
+        if let Some(at) = self.new_releases_at {
+            if at.elapsed() < Duration::from_secs(600) {
+                return;
+            }
+        }
+        self.new_releases_loading = true;
+        self.req(api::Req::NewReleases);
+    }
+
+    /// Звоночек справа сверху: новые релизы (альбомы, синглы, EP).
     fn bell_ui(&mut self, ctx: &egui::Context) {
         if !self.bell_open {
             return;
         }
         let mut open = true;
-        let mut play: Option<String> = None;
-        let items = self.recent.iter().take(10).cloned().collect::<Vec<_>>();
+        let items = self.new_releases.clone();
+        let loading = self.new_releases_loading;
+        for r in &items {
+            self.want_image(r.image.clone());
+        }
+        let mut open_release: Option<api::NewRelease> = None;
         let area = egui::Area::new(egui::Id::new("bell_menu"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-28.0, 68.0))
@@ -2440,30 +2487,123 @@ impl App {
                     .corner_radius(10)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_min_width(260.0);
-                        ui.label(RichText::new("Новые треки").size(11.5).color(MUT));
+                        ui.set_min_width(320.0);
+                        ui.set_max_width(340.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Новые релизы")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TXT),
+                            );
+                            if loading {
+                                ui.add(egui::Spinner::new().size(11.0));
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Свежие альбомы и синглы")
+                                .size(10.5)
+                                .color(MUT),
+                        );
                         ui.add_space(6.0);
                         if items.is_empty() {
                             ui.label(
-                                RichText::new("Пока пусто: включи что-нибудь — трек появится здесь.")
-                                    .size(12.5)
-                                    .color(MUT),
+                                RichText::new(if loading {
+                                    "Загружаю релизы…"
+                                } else {
+                                    "Пока ничего нового: загляни позже."
+                                })
+                                .size(12.0)
+                                .color(MUT),
                             );
+                            return;
                         }
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for t in &items {
-                            let b = egui::Button::new(
-                                RichText::new(format!("{} — {}", t.name, t.artists))
-                                    .size(12.5)
-                                    .color(TXT),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .corner_radius(6)
-                            .min_size(Vec2::new(236.0, 26.0));
-                            if ui.add(b).clicked() {
-                                play = Some(t.uri.clone());
-                            }
-                        }
+                        let visible = items.len().min(8) as f32;
+                        let rows_h = (visible * 50.0 - 2.0).max(48.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(rows_h)
+                            .min_scrolled_height(rows_h)
+                            .id_salt("bell_scroll")
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for r in &items {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), 48.0),
+                                        Sense::click(),
+                                    );
+                                    let resp =
+                                        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(7),
+                                            CARD_HOVER,
+                                        );
+                                    }
+                                    let img = Rect::from_min_size(
+                                        egui::pos2(rect.left() + 4.0, rect.center().y - 19.0),
+                                        Vec2::splat(38.0),
+                                    );
+                                    let tex = r
+                                        .image
+                                        .as_deref()
+                                        .and_then(|u| self.tex(u))
+                                        .map(|t| t.id());
+                                    match tex {
+                                        Some(id) => {
+                                            ui.painter()
+                                                .image(id, img, uv_full(), Color32::WHITE);
+                                        }
+                                        None => {
+                                            ui.painter().rect_filled(
+                                                img,
+                                                CornerRadius::same(5),
+                                                CARD,
+                                            );
+                                        }
+                                    }
+                                    let x = img.right() + 9.0;
+                                    let tp = ui.painter().with_clip_rect(Rect::from_min_max(
+                                        egui::pos2(x, rect.top()),
+                                        egui::pos2(rect.right() - 4.0, rect.bottom()),
+                                    ));
+                                    tp.text(
+                                        egui::pos2(x, rect.center().y - 8.0),
+                                        Align2::LEFT_CENTER,
+                                        &r.name,
+                                        FontId::proportional(13.0),
+                                        TXT,
+                                    );
+                                    let mut sub: Vec<String> = Vec::new();
+                                    let who = if r.artists.trim().is_empty() {
+                                        &r.artist
+                                    } else {
+                                        &r.artists
+                                    };
+                                    if !who.trim().is_empty() {
+                                        sub.push(who.clone());
+                                    }
+                                    if !r.kind.is_empty() {
+                                        sub.push(r.kind.clone());
+                                    }
+                                    let when = fmt_release_date(&r.date)
+                                        .or_else(|| r.year.map(|y| y.to_string()))
+                                        .unwrap_or_default();
+                                    if !when.is_empty() {
+                                        sub.push(when);
+                                    }
+                                    tp.text(
+                                        egui::pos2(x, rect.center().y + 9.0),
+                                        Align2::LEFT_CENTER,
+                                        sub.join(" • "),
+                                        FontId::proportional(10.8),
+                                        MUT,
+                                    );
+                                    if resp.clicked() {
+                                        open_release = Some(r.clone());
+                                    }
+                                }
+                            });
                     });
             });
         let rect = area.response.rect;
@@ -2480,17 +2620,19 @@ impl App {
         if pressed_outside {
             open = false;
         }
-        if let Some(uri) = play {
-            if let Some(d) = self.device_id.clone() {
-                self.ctrl(api::Req::Play {
-                    device: d,
-                    uris: Some(vec![uri]),
-                    context: None,
-                    offset_pos: None,
-                    offset_uri: None,
-                });
-                self.poll_soon();
-                self.toast("Играю новый трек");
+        if let Some(r) = open_release {
+            if !r.album_id.is_empty() {
+                self.album_release = Some(r.clone());
+                self.navigate(View::Album(r.album_id.clone(), r.name.clone()));
+            } else {
+                let who = if r.artist.trim().is_empty() {
+                    r.artists.trim().to_string()
+                } else {
+                    r.artist.trim().to_string()
+                };
+                if !who.is_empty() {
+                    self.navigate(View::Artist(r.artist_id.clone(), who));
+                }
             }
             open = false;
         }
@@ -2597,15 +2739,15 @@ impl App {
                 }
                 ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
                 ui.add_space(6.0);
-                // Звоночек: новые треки. Страница «Что нового» переехала
+                // Звоночек: новые релизы. Страница «Что нового» переехала
                 // вниз настроек.
                 let bell = icon_btn_state(ui, 30.0, Icon::Bell, self.bell_open)
-                    .on_hover_text("Новые треки");
+                    .on_hover_text("Новые релизы");
                 self.bell_btn_rect = Some(bell.rect);
                 if bell.clicked() {
                     self.bell_open = !self.bell_open;
                     if self.bell_open {
-                        self.refresh_recent();
+                        self.refresh_new_releases();
                     }
                 }
             });
@@ -3567,17 +3709,58 @@ impl App {
         };
         self.err_banner(ui);
         let first = self.tracks.first().cloned();
-        if let Some(t) = &first {
-            self.want_image(t.image_big.clone().or_else(|| t.image.clone()));
+        // Если релиз открыт из звоночка, шапка известна и без загрузки треков.
+        let relmeta = self.album_release.clone().filter(|m| {
+            (!m.album_id.is_empty() && m.album_id == id)
+                || (id.is_empty() && m.name.eq_ignore_ascii_case(&name))
+        });
+        let cover = first
+            .as_ref()
+            .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()))
+            .or_else(|| relmeta.as_ref().and_then(|m| m.image.clone()));
+        if let Some(u) = cover.clone() {
+            self.want_image(Some(u));
         }
+        let header_artists: Vec<(String, String)> = if let Some(t) = &first {
+            t.artist_list()
+        } else if let Some(m) = &relmeta {
+            let raw = if m.artists.trim().is_empty() {
+                &m.artist
+            } else {
+                &m.artists
+            };
+            raw.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let aid = if !m.artist_id.is_empty()
+                        && s.eq_ignore_ascii_case(m.artist.trim())
+                    {
+                        m.artist_id.clone()
+                    } else {
+                        String::new()
+                    };
+                    (s.to_string(), aid)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let header_year = first
+            .as_ref()
+            .and_then(|t| t.release_year)
+            .or_else(|| relmeta.as_ref().and_then(|m| m.year))
+            .or_else(|| {
+                relmeta
+                    .as_ref()
+                    .and_then(|m| m.date.get(..4))
+                    .and_then(|y| y.parse::<u16>().ok())
+            });
         let mut open_artist: Option<(String, String)> = None;
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let (img_rect, _) = ui.allocate_exact_size(Vec2::splat(120.0), Sense::hover());
-            let cover = first
-                .as_ref()
-                .and_then(|t| t.image_big.clone().or_else(|| t.image.clone()));
             let tex_id = cover.as_deref().and_then(|u| self.tex(u)).map(|t| t.id());
             match tex_id {
                 Some(tex) => ui.painter().image(tex, img_rect, uv_full(), Color32::WHITE),
@@ -3588,17 +3771,27 @@ impl App {
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 ui.add_space(8.0);
-                ui.label(RichText::new("РЕЛИЗ").size(11.0).strong().color(MUT));
+                let eyebrow = relmeta
+                    .as_ref()
+                    .map(|m| m.kind.trim())
+                    .filter(|k| !k.is_empty())
+                    .map(|k| k.to_uppercase())
+                    .unwrap_or_else(|| "РЕЛИЗ".to_string());
+                ui.label(RichText::new(eyebrow).size(11.0).strong().color(MUT));
                 ui.add_space(2.0);
                 ui.label(RichText::new(&name).size(26.0).strong().color(TXT));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let mut meta: Vec<String> = Vec::new();
-                    if let Some(t) = &first {
-                        if !t.artists.is_empty() {
+                    if !header_artists.is_empty() {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (ai, (aname, aid)) in header_artists.iter().enumerate() {
+                            if ai > 0 {
+                                ui.label(RichText::new(",").size(12.5).color(MUT));
+                            }
                             let a = ui.add(
                                 egui::Label::new(
-                                    RichText::new(&t.artists).size(12.5).color(MUT),
+                                    RichText::new(aname).size(12.5).color(MUT),
                                 )
                                 .sense(Sense::click()),
                             );
@@ -3607,20 +3800,13 @@ impl App {
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                let name = t
-                                    .artists
-                                    .split(',')
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-                                open_artist =
-                                    Some((t.artist_id.clone().unwrap_or_default(), name));
+                                open_artist = Some((aid.clone(), aname.clone()));
                             }
                         }
-                        if let Some(y) = t.release_year {
-                            meta.push(y.to_string());
-                        }
+                        ui.add_space(4.0);
+                    }
+                    if let Some(y) = header_year {
+                        meta.push(y.to_string());
                     }
                     meta.push(format!("{} треков", self.tracks.len()));
                     ui.label(
@@ -4344,26 +4530,70 @@ impl App {
             FontId::proportional(14.0),
             if is_cur { ACCENT } else { TXT },
         );
-        // Имя исполнителя под названием трека кликабельно — открывает
-        // страницу исполнителя (подсказка появляется при наведении).
+        // Имена исполнителей под названием трека кликабельны по отдельности:
+        // клик открывает именно выбранного исполнителя, а не первого.
         let artist_rect = Rect::from_min_max(
             egui::pos2(img.right() + 12.0, cy + 1.0),
             egui::pos2(heart.left() - 8.0, cy + 19.0),
         );
-        let aresp = ui
-            .interact(
-                artist_rect,
-                ui.id().with(("artist_row", i, t.uri.as_str())),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        tp.text(
-            egui::pos2(img.right() + 12.0, cy + 10.0),
-            Align2::LEFT_CENTER,
-            &t.artists,
-            FontId::proportional(11.5),
-            if aresp.hovered() { TXT } else { MUT },
-        );
+        let mut clicked_artist: Option<(String, String)> = None;
+        let artists = t.artist_list();
+        if !artists.is_empty() {
+            let font = FontId::proportional(11.5);
+            let clip = Rect::from_min_max(
+                egui::pos2(img.right() + 12.0, artist_rect.top()),
+                egui::pos2(heart.left() - 12.0, artist_rect.bottom()),
+            );
+            let comma_w = ui
+                .painter()
+                .layout_no_wrap(", ".to_string(), font.clone(), MUT)
+                .size()
+                .x;
+            let mut x = img.right() + 12.0;
+            for (ai, (name, aid)) in artists.iter().enumerate() {
+                let w = ui
+                    .painter()
+                    .layout_no_wrap(name.clone(), font.clone(), MUT)
+                    .size()
+                    .x;
+                let seg = Rect::from_min_max(
+                    egui::pos2(x, artist_rect.top()),
+                    egui::pos2(x + w, artist_rect.bottom()),
+                );
+                let visible = seg.intersect(clip);
+                if visible.width() <= 0.0 {
+                    break;
+                }
+                let aresp = ui
+                    .interact(
+                        visible,
+                        ui.id().with(("artist_row", i, t.uri.as_str(), ai)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                tp.text(
+                    egui::pos2(x, cy + 10.0),
+                    Align2::LEFT_CENTER,
+                    name,
+                    font.clone(),
+                    if aresp.hovered() { TXT } else { MUT },
+                );
+                if aresp.clicked() {
+                    clicked_artist = Some((aid.clone(), name.clone()));
+                }
+                x += w;
+                if ai + 1 < artists.len() {
+                    tp.text(
+                        egui::pos2(x, cy + 10.0),
+                        Align2::LEFT_CENTER,
+                        ", ",
+                        font.clone(),
+                        MUT,
+                    );
+                    x += comma_w;
+                }
+            }
+        }
         let hcol = if liked {
             ACCENT
         } else if hresp.hovered() {
@@ -4389,13 +4619,9 @@ impl App {
             .interact_pointer_pos()
             .map(|pos| heart.contains(pos))
             .unwrap_or(false);
-        if aresp.clicked() && !over_heart {
-            let name = t.artists.split(',').next().unwrap_or("").trim().to_string();
+        if let Some((aid, name)) = clicked_artist {
             if !name.is_empty() {
-                self.navigate(View::Artist(
-                    t.artist_id.clone().unwrap_or_default(),
-                    name,
-                ));
+                self.navigate(View::Artist(aid, name));
                 return false;
             }
         }
@@ -4460,17 +4686,28 @@ impl App {
             let items = player::queue_upcoming(40)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|q| api::Track {
-                    uri: q.uri,
-                    name: q.name,
-                    artists: q.artists,
-                    album: q.album,
-                    image: q.image.clone(),
-                    image_big: q.image,
-                    duration_ms: q.duration_ms,
-                    release_year: None,
-                    artist_id: None,
-                    explicit: false,
+                .map(|q| {
+                    let artist_names: Vec<String> = q
+                        .artists
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    api::Track {
+                        uri: q.uri,
+                        name: q.name,
+                        artists: q.artists,
+                        album: q.album,
+                        image: q.image.clone(),
+                        image_big: q.image,
+                        duration_ms: q.duration_ms,
+                        release_year: None,
+                        artist_id: None,
+                        artist_names,
+                        artist_ids: Vec::new(),
+                        album_id: None,
+                        explicit: false,
+                    }
                 })
                 .collect::<Vec<_>>();
             let _ = tx.send(items);
@@ -5038,27 +5275,32 @@ impl App {
                                 )
                                 .truncate(),
                             );
-                            let a = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&t.artists).size(11.5).color(MUT),
-                                )
-                                .truncate()
-                                .sense(Sense::click()),
-                            );
-                            if a
-                                .on_hover_text("Открыть исполнителя")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                artist_click = Some((
-                                    t.artist_id.clone().unwrap_or_default(),
-                                    t.artists
-                                        .split(',')
-                                        .next()
-                                        .unwrap_or("")
-                                        .trim()
-                                        .to_string(),
-                                ));
+                            let artists = t.artist_list();
+                            if artists.is_empty() {
+                                ui.label(RichText::new(&t.artists).size(11.5).color(MUT));
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for (ai, (aname, aid)) in artists.iter().enumerate() {
+                                        if ai > 0 {
+                                            ui.label(RichText::new(",").size(11.5).color(MUT));
+                                        }
+                                        let a = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(aname).size(11.5).color(MUT),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        );
+                                        if a
+                                            .on_hover_text("Открыть исполнителя")
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            artist_click = Some((aid.clone(), aname.clone()));
+                                        }
+                                    }
+                                });
                             }
                         } else {
                             ui.label(
@@ -6075,6 +6317,30 @@ fn uv_full() -> Rect {
 fn fmt_time(ms: u32) -> String {
     let s = ms / 1000;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// `YYYY-MM-DD` → `ДД.ММ.ГГГГ`, `YYYY-MM` → `ММ.ГГГГ`.
+fn fmt_release_date(s: &str) -> Option<String> {
+    let b = s.trim().as_bytes();
+    if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
+        let y = std::str::from_utf8(&b[0..4]).ok()?;
+        let m = std::str::from_utf8(&b[5..7]).ok()?;
+        let d = std::str::from_utf8(&b[8..10]).ok()?;
+        if y.bytes().all(|c| c.is_ascii_digit())
+            && m.bytes().all(|c| c.is_ascii_digit())
+            && d.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Some(format!("{d}.{m}.{y}"));
+        }
+    }
+    if b.len() == 7 && b[4] == b'-' {
+        let y = std::str::from_utf8(&b[0..4]).ok()?;
+        let m = std::str::from_utf8(&b[5..7]).ok()?;
+        if y.bytes().all(|c| c.is_ascii_digit()) && m.bytes().all(|c| c.is_ascii_digit()) {
+            return Some(format!("{m}.{y}"));
+        }
+    }
+    None
 }
 
 /// 1234567 → «1 234 567».
