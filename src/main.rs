@@ -41,6 +41,7 @@ const CHANGELOG: &[(&str, &str, &[&str])] = &[
             "Звоночек в верхней панели: новые релизы — свежие альбомы, синглы и EP, клик открывает релиз.",
             "Клик по любому исполнителю под треком открывает именно его, а не первого.",
             "Правый клик по треку: «Играть», в очередь, в плейлист, в любимые, копировать ссылку.",
+            "Правый клик по плейлисту: изменить сведения, удалить, копировать ссылку.",
             "Раздел «О программе» в настройках: «Что нового» и ссылка на GitHub.",
             "Своя сортировка у каждого плейлиста: запоминается и не сбрасывается.",
             "Поиск по названию, исполнителю и альбому внутри плейлиста.",
@@ -335,6 +336,15 @@ struct TrackMenu {
     opened: Instant,
 }
 
+/// Контекстное меню плейлиста (правый клик в списке слева или на главной).
+#[derive(Clone)]
+struct PlaylistMenu {
+    pos: egui::Pos2,
+    pl: api::Playlist,
+    /// Когда меню открыли — чтобы клик, которым его открыли, не закрыл его.
+    opened: Instant,
+}
+
 /// Пункт контекстного меню: иконка слева, подпись, стрелка подраздела.
 fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, arrow: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(
@@ -550,9 +560,16 @@ struct App {
     pl_private: bool,
     pl_creating: bool,
     pl_err: Option<String>,
+    /// Какой плейлист редактируем (None — диалог создания нового).
+    pl_edit_id: Option<String>,
+    /// Плейлист, удаление которого сейчас подтверждают.
+    pl_delete: Option<api::Playlist>,
+    pl_deleting: bool,
 
     /// Контекстное меню трека (правый клик по строке).
     track_menu: Option<TrackMenu>,
+    /// Контекстное меню плейлиста.
+    pl_menu: Option<PlaylistMenu>,
 }
 
 impl App {
@@ -673,7 +690,11 @@ impl App {
             pl_private: true,
             pl_creating: false,
             pl_err: None,
+            pl_edit_id: None,
+            pl_delete: None,
+            pl_deleting: false,
             track_menu: None,
+            pl_menu: None,
         };
         // автовход, если токен уже есть
         if let Some(t) = oauth::load() {
@@ -1170,6 +1191,45 @@ impl App {
                         self.navigate(View::Playlist(pl.id, pl.name));
                     }
                 }
+                api::Evt::PlaylistUpdated(id, name, desc) => {
+                    for p in &mut self.playlists {
+                        if p.id == id {
+                            p.name = name.clone();
+                            p.description = desc.clone();
+                        }
+                    }
+                    if let View::Playlist(vid, vname) = &mut self.view {
+                        if *vid == id {
+                            *vname = name.clone();
+                        }
+                    }
+                    for v in &mut self.history {
+                        if let View::Playlist(vid, vname) = v {
+                            if *vid == id {
+                                *vname = name.clone();
+                            }
+                        }
+                    }
+                    self.pl_dialog = false;
+                    self.pl_creating = false;
+                    self.pl_edit_id = None;
+                    self.pl_err = None;
+                    self.toast("Сведения о плейлисте обновлены");
+                }
+                api::Evt::PlaylistDeleted(id) => {
+                    self.playlists.retain(|p| p.id != id);
+                    self.settings.pinned.retain(|x| x != &id);
+                    self.settings.order.retain(|x| x != &id);
+                    self.settings_dirty = Some(Instant::now());
+                    self.history
+                        .retain(|v| !matches!(v, View::Playlist(vid, _) if *vid == id));
+                    if matches!(&self.view, View::Playlist(vid, _) if *vid == id) {
+                        self.open_view(View::Home);
+                    }
+                    self.pl_delete = None;
+                    self.pl_deleting = false;
+                    self.toast("Плейлист удалён");
+                }
                 api::Evt::HomeSections(s) => {
                     for sec in &s {
                         for it in &sec.items {
@@ -1241,6 +1301,13 @@ impl App {
                 }
                 api::Evt::Error(e) => {
                     self.liked_busy = false;
+                    if self.pl_creating {
+                        self.pl_creating = false;
+                        if self.pl_dialog {
+                            self.pl_err = Some(e.clone());
+                        }
+                    }
+                    self.pl_deleting = false;
                     self.err = Some(e);
                 }
                 api::Evt::Toast(s) => self.toast(s),
@@ -1919,6 +1986,7 @@ impl App {
         self.toast_ui(ctx);
         self.bell_ui(ctx);
         self.track_menu_ui(ctx);
+        self.pl_menu_ui(ctx);
         self.window_chrome(ctx);
     }
 
@@ -2725,6 +2793,101 @@ impl App {
             playlists: false,
             opened: Instant::now(),
         });
+        self.pl_menu = None;
+    }
+
+    fn open_pl_menu(&mut self, ctx: &egui::Context, pl: &api::Playlist) {
+        let pos = ctx
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or_else(|| ctx.screen_rect().center());
+        self.track_menu = None;
+        self.pl_menu = Some(PlaylistMenu {
+            pos,
+            pl: pl.clone(),
+            opened: Instant::now(),
+        });
+    }
+
+    /// Правый клик по плейлисту: изменить сведения, удалить, скопировать ссылку.
+    fn pl_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.pl_menu.clone() else {
+            return;
+        };
+        enum Act {
+            Edit,
+            Delete,
+            Copy,
+        }
+        let pl = menu.pl.clone();
+        let mut act: Option<Act> = None;
+        let area = egui::Area::new(egui::Id::new("pl_ctx_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(236.0);
+                        ui.set_max_width(236.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        if menu_item(ui, "✎", "Изменить сведения", false) {
+                            act = Some(Act::Edit);
+                        }
+                        if menu_item(ui, "✕", "Удалить", false) {
+                            act = Some(Act::Delete);
+                        }
+                        menu_sep(ui);
+                        if menu_item(ui, "", "Копировать ссылку", false) {
+                            act = Some(Act::Copy);
+                        }
+                    });
+            });
+        let menu_rect = area.response.rect;
+        let click_outside = ctx.input(|i| {
+            i.pointer.any_click()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !menu_rect.contains(p))
+                    .unwrap_or(false)
+        });
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close = escape
+            || (click_outside && menu.opened.elapsed() >= Duration::from_millis(120));
+        if let Some(a) = act {
+            close = true;
+            match a {
+                Act::Edit => {
+                    self.pl_name = pl.name.clone();
+                    self.pl_desc = pl.description.clone();
+                    self.pl_edit_id = Some(pl.id.clone());
+                    self.pl_creating = false;
+                    self.pl_err = None;
+                    self.pl_dialog = true;
+                }
+                Act::Delete => {
+                    self.pl_delete = Some(pl.clone());
+                    self.pl_deleting = false;
+                }
+                Act::Copy => {
+                    let url = if pl.id.starts_with("local") {
+                        String::new()
+                    } else {
+                        format!("https://open.spotify.com/playlist/{}", pl.id)
+                    };
+                    if !url.is_empty() {
+                        ctx.copy_text(url);
+                        self.toast("Ссылка на плейлист скопирована");
+                    }
+                }
+            }
+        }
+        if close {
+            self.pl_menu = None;
+        }
     }
 
     /// Правый клик по треку: меню действий, как в Spotify, но без лишнего
@@ -3269,6 +3432,7 @@ impl App {
             self.pl_desc.clear();
             self.pl_private = true;
             self.pl_err = None;
+            self.pl_edit_id = None;
             self.pl_dialog = true;
         }
         if let Some(v) = go {
@@ -3368,6 +3532,10 @@ impl App {
                 );
             }
             self.drag_row(&resp, &pl.id);
+            if resp.secondary_clicked() {
+                self.open_pl_menu(ui.ctx(), pl);
+                return (false, false);
+            }
             let resp = resp.on_hover_text(&pl.name);
             (resp.clicked() && !star_clicked, star_clicked)
         } else {
@@ -3443,6 +3611,10 @@ impl App {
                 },
             );
             self.drag_row(&resp, &pl.id);
+            if resp.secondary_clicked() {
+                self.open_pl_menu(ui.ctx(), pl);
+                return (false, false);
+            }
             (resp.clicked() && !sresp.clicked(), sresp.clicked())
         }
     }
@@ -4215,7 +4387,17 @@ impl App {
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(110));
                 let _ = resp;
             });
-        egui::Window::new(RichText::new("Новый плейлист").size(16.0).strong().color(TXT))
+        let editing = self.pl_edit_id.is_some();
+        egui::Window::new(
+            RichText::new(if editing {
+                "Изменить сведения"
+            } else {
+                "Новый плейлист"
+            })
+            .size(16.0)
+            .strong()
+            .color(TXT),
+        )
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -4248,8 +4430,10 @@ impl App {
                         .hint_text("Пара слов о подборке")
                         .margin(Vec2::new(10.0, 6.0)),
                 );
-                ui.add_space(8.0);
-                ui.checkbox(&mut self.pl_private, "Приватный — виден только мне");
+                if !editing {
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.pl_private, "Приватный — виден только мне");
+                }
                 if let Some(e) = &self.pl_err {
                     ui.add_space(8.0);
                     ui.label(
@@ -4263,7 +4447,13 @@ impl App {
                     let ready = !self.pl_name.trim().is_empty() && !self.pl_creating;
                     let btn = egui::Button::new(
                         RichText::new(if self.pl_creating {
-                            "Создаю…"
+                            if editing {
+                                "Сохраняю…"
+                            } else {
+                                "Создаю…"
+                            }
+                        } else if editing {
+                            "Сохранить"
                         } else {
                             "Создать плейлист"
                         })
@@ -4296,26 +4486,127 @@ impl App {
         if !open || cancel {
             self.pl_dialog = false;
             self.pl_creating = false;
+            self.pl_edit_id = None;
             return;
         }
         if create && !self.pl_creating {
-            let user = self.profile.id.clone();
-            if user.is_empty() {
-                self.pl_err = Some(
-                    "Профиль ещё загружается — попробуй через секунду.".into(),
-                );
-            } else if self.pl_name.trim().is_empty() {
+            if self.pl_name.trim().is_empty() {
                 self.pl_err = Some("Впиши название плейлиста.".into());
-            } else {
+            } else if let Some(id) = self.pl_edit_id.clone() {
                 self.pl_creating = true;
                 self.pl_err = None;
-                self.req(api::Req::CreatePlaylist {
-                    user,
+                self.req(api::Req::EditPlaylist {
+                    id,
                     name: self.pl_name.trim().to_string(),
                     desc: self.pl_desc.trim().to_string(),
-                    public: !self.pl_private,
                 });
+            } else {
+                let user = self.profile.id.clone();
+                if user.is_empty() {
+                    self.pl_err = Some(
+                        "Профиль ещё загружается — попробуй через секунду.".into(),
+                    );
+                } else {
+                    self.pl_creating = true;
+                    self.pl_err = None;
+                    self.req(api::Req::CreatePlaylist {
+                        user,
+                        name: self.pl_name.trim().to_string(),
+                        desc: self.pl_desc.trim().to_string(),
+                        public: !self.pl_private,
+                    });
+                }
             }
+        }
+    }
+
+    /// Подтверждение удаления плейлиста.
+    fn pl_delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pl) = self.pl_delete.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("pl_delete_dim"))
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(110));
+                let _ = resp;
+            });
+        egui::Window::new(RichText::new("Удалить плейлист?").size(16.0).strong().color(TXT))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Удалить «{}» из библиотеки Spotify?",
+                        pl.name
+                    ))
+                    .size(13.0)
+                    .color(TXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Плейлист исчезнет из списка слева. Это действие нельзя отменить.")
+                        .size(11.5)
+                        .color(MUT),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let ready = !self.pl_deleting;
+                    let btn = egui::Button::new(
+                        RichText::new(if self.pl_deleting {
+                            "Удаляю…"
+                        } else {
+                            "Удалить"
+                        })
+                        .size(13.0)
+                        .strong()
+                        .color(if ready { Color32::WHITE } else { MUT }),
+                    )
+                    .fill(if ready {
+                        Color32::from_rgb(0xd9, 0x3a, 0x3a)
+                    } else {
+                        CARD
+                    })
+                    .corner_radius(8)
+                    .min_size(Vec2::new(120.0, 32.0));
+                    if ui.add_enabled(ready, btn).clicked() {
+                        confirm = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Отмена").size(12.5).color(TXT))
+                                .fill(CARD)
+                                .corner_radius(8)
+                                .min_size(Vec2::new(84.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+            });
+        if !open || cancel {
+            self.pl_delete = None;
+            self.pl_deleting = false;
+            return;
+        }
+        if confirm && !self.pl_deleting {
+            self.pl_deleting = true;
+            self.err = None;
+            self.req(api::Req::DeletePlaylist { id: pl.id.clone() });
         }
     }
 
@@ -4663,6 +4954,8 @@ impl App {
                         );
                         if resp.clicked() {
                             picked = Some((pl.id.clone(), pl.name.clone()));
+                        } else if resp.secondary_clicked() {
+                            self.open_pl_menu(ui.ctx(), pl);
                         }
                     }
                 }
@@ -7076,6 +7369,7 @@ impl eframe::App for App {
         }
         if self.screen == Screen::Main {
             self.playlist_dialog(ctx);
+            self.pl_delete_dialog(ctx);
         }
         if self.screen == Screen::Main && self.mini_open {
             self.mini_player(ctx);

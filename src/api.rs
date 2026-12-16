@@ -162,6 +162,8 @@ pub struct Playlist {
     pub name: String,
     pub image: Option<String>,
     pub total: u32,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// Одна карточка на главной: плейлист Spotify или локально собранная
@@ -267,6 +269,10 @@ pub enum Req {
         playlist_name: String,
         uri: String,
     },
+    /// Изменить сведения о плейлисте (название и описание).
+    EditPlaylist { id: String, name: String, desc: String },
+    /// Удалить плейлист (отписаться от него).
+    DeletePlaylist { id: String },
 
     // управление воспроизведением
     Devices,
@@ -339,6 +345,10 @@ pub enum Evt {
     Queued(Track),
     /// Короткое уведомление в интерфейсе.
     Toast(String),
+    /// Сведения о плейлисте изменены: id, новое название, описание.
+    PlaylistUpdated(String, String, String),
+    /// Плейлист удалён из библиотеки: id.
+    PlaylistDeleted(String),
     /// Плейлист создан — интерфейс сразу добавляет его в список.
     PlaylistCreated(Playlist),
 }
@@ -549,6 +559,19 @@ fn local_album_tracks(name: &str, artist: &str) -> Vec<Track> {
         .collect()
 }
 
+/// Если Spotify отказал из-за нехватки прав OAuth, подсказываем переподключиться.
+fn scope_hint(e: String, action: &str) -> String {
+    let low = e.to_lowercase();
+    if low.contains("scope") || low.contains("insufficient") {
+        format!(
+            "Spotify не разрешил {action}: аккаунт подключён без нужного права. \
+             Открой Настройки → Аккаунт → «Переподключить Spotify» и войди заново."
+        )
+    } else {
+        e
+    }
+}
+
 fn playlist_from(v: &serde_json::Value) -> Option<Playlist> {
     let id = v.get("id")?.as_str()?.to_string();
     let image = v
@@ -572,6 +595,11 @@ fn playlist_from(v: &serde_json::Value) -> Option<Playlist> {
             .and_then(|t| t.get("total"))
             .and_then(|t| t.as_u64())
             .unwrap_or(0) as u32,
+        description: v
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -721,6 +749,7 @@ fn local_mix(day: u64, n: usize, liked: &[Track], take: usize) -> Option<HomeIte
             name: format!("Микс дня {n}"),
             image: mix_cover(&tracks),
             total,
+            description: String::new(),
         },
         tracks,
     })
@@ -814,6 +843,7 @@ fn local_years(api: &Api, liked: &[Track]) -> (String, Vec<HomeItem>) {
                 name: format!("Твой топ {year}"),
                 image: mix_cover(&tracks),
                 total,
+                description: String::new(),
             },
             tracks,
         });
@@ -836,6 +866,7 @@ fn local_years(api: &Api, liked: &[Track]) -> (String, Vec<HomeItem>) {
                 name: "Твой топ — новое".to_string(),
                 image: mix_cover(&recent),
                 total,
+                description: String::new(),
             },
             tracks: recent,
         });
@@ -848,6 +879,7 @@ fn local_years(api: &Api, liked: &[Track]) -> (String, Vec<HomeItem>) {
                 name: "Твой топ — всё время".to_string(),
                 image: mix_cover(&all),
                 total,
+                description: String::new(),
             },
             tracks: all,
         });
@@ -866,6 +898,7 @@ fn link_year_items(api: &Api, links: &[String]) -> Vec<HomeItem> {
             name: format!("Твой топ {}", n + 1),
             image: None,
             total: 0,
+            description: String::new(),
         };
         let embed = format!(
             "https://open.spotify.com/oembed?url=https://open.spotify.com/playlist/{id}"
@@ -1201,6 +1234,7 @@ fn harvest_daily(api: &Api, device: &str) -> Vec<HomeItem> {
                 name: name.clone(),
                 image: mix_cover(&ctx_tracks),
                 total,
+                description: String::new(),
             },
             tracks: ctx_tracks,
         });
@@ -2217,6 +2251,11 @@ pub fn spawn(
                                             .and_then(|t| t.get("total"))
                                             .and_then(|t| t.as_u64())
                                             .unwrap_or(0) as u32,
+                                        description: p
+                                            .get("description")
+                                            .and_then(|d| d.as_str())
+                                            .unwrap_or("")
+                                            .to_string(),
                                     })
                                 })
                                 .collect();
@@ -2632,6 +2671,54 @@ pub fn spawn(
                         }
                     }
                 }
+                Req::EditPlaylist { id, name, desc } => {
+                    let path = format!("/playlists/{}", urlencoding::encode(&id));
+                    let body = serde_json::json!({
+                        "name": &name,
+                        "description": &desc,
+                    });
+                    match api.request(reqwest::Method::PUT, &path, Some(&body), None) {
+                        Ok(_) => {
+                            eprintln!("[playlist] сведения обновлены: {name}");
+                            // Правка локального кэша: иначе после перезапуска
+                            // (когда Web API недоступен) вернулось бы старое название.
+                            if let Some((_, mut list)) = cache_load::<Vec<Playlist>>("playlists") {
+                                for p in &mut list {
+                                    if p.id == id {
+                                        p.name = name.clone();
+                                        p.description = desc.clone();
+                                    }
+                                }
+                                cache_save("playlists", &list);
+                            }
+                            Some(Evt::PlaylistUpdated(id, name, desc))
+                        }
+                        Err(e) => Some(Evt::Error(scope_hint(
+                            e,
+                            "изменить сведения о плейлисте",
+                        ))),
+                    }
+                }
+                Req::DeletePlaylist { id } => {
+                    let path = format!(
+                        "/playlists/{}/followers",
+                        urlencoding::encode(&id)
+                    );
+                    match api.request(reqwest::Method::DELETE, &path, None, None) {
+                        Ok(_) => {
+                            eprintln!("[playlist] удалён: {id}");
+                            let _ = std::fs::remove_file(cache_path(&cache_key(&format!(
+                                "pl_{id}"
+                            ))));
+                            if let Some((_, mut list)) = cache_load::<Vec<Playlist>>("playlists") {
+                                list.retain(|p| p.id != id);
+                                cache_save("playlists", &list);
+                            }
+                            Some(Evt::PlaylistDeleted(id))
+                        }
+                        Err(e) => Some(Evt::Error(scope_hint(e, "удалить плейлист"))),
+                    }
+                }
                 Req::CreatePlaylist {
                     user,
                     name,
@@ -2670,6 +2757,11 @@ pub fn spawn(
                                         .and_then(|x| x.as_str())
                                         .map(String::from),
                                     total: 0,
+                                    description: v
+                                        .get("description")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
                                 }))
                             }
                             Ok(None) => Some(Evt::Error(
