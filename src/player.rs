@@ -14,6 +14,67 @@ use std::time::Duration;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+/// Job Object: Soloist запускается скрытым дочерним процессом и живёт, пока
+/// открыт spotylite. Когда процесс spotylite завершается (в том числе аварийно
+/// или его сняли через диспетчер задач), Windows закрывает дескриптор задания
+/// и сама гасит Soloist вместе с его потомками — «одним приложением».
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB: OnceLock<isize> = OnceLock::new();
+
+    fn handle() -> HANDLE {
+        let h = *JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return 0;
+            }
+            job as isize
+        });
+        h as HANDLE
+    }
+
+    /// Привязать Soloist к заданию spotylite.
+    pub fn bind(child: &Child) -> bool {
+        let job = handle();
+        if job.is_null() {
+            return false;
+        }
+        unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) != 0 }
+    }
+
+    /// Завершить Soloist и всех его потомков при штатном выходе.
+    pub fn terminate() {
+        let job = handle();
+        if !job.is_null() {
+            unsafe {
+                TerminateJobObject(job, 1);
+            }
+        }
+    }
+}
+
 pub const DEVICE_NAME: &str = "Spotylite";
 const SOLOIST_URL: &str =
     "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
@@ -387,8 +448,9 @@ fn run(ev: Sender<Evt>, rx: std::sync::mpsc::Receiver<Cmd>, ctx: egui::Context) 
 
     let _ = child.kill();
     let _ = child.wait();
+    // Job Object добивает и Soloist, и всех его потомков, без PowerShell.
     #[cfg(windows)]
-    kill_stale(&bin_path());
+    job::terminate();
     eprintln!("[soloist] остановлен");
 }
 
@@ -449,7 +511,7 @@ fn spawn_soloist(exe: &Path) -> Result<Child, String> {
     }
     let _ = setup.wait();
 
-    Command::new(exe)
+    let child = Command::new(exe)
         .arg("-n")
         .arg(DEVICE_NAME)
         .arg("-D")
@@ -465,5 +527,12 @@ fn spawn_soloist(exe: &Path) -> Result<Child, String> {
         .stderr(Stdio::from(log_err))
         .creation_flags(0x0800_0000)
         .spawn()
-        .map_err(|e| format!("Не запустить Spotify Soloist: {e}"))
+        .map_err(|e| format!("Не запустить Spotify Soloist: {e}"))?;
+    #[cfg(windows)]
+    {
+        if !job::bind(&child) {
+            eprintln!("[soloist] не удалось привязать процесс к заданию spotylite");
+        }
+    }
+    Ok(child)
 }
