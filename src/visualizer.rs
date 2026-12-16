@@ -74,12 +74,6 @@ fn read_pid() -> u32 {
         .unwrap_or(0)
 }
 
-/// PID запущенного Soloist (0 — ещё не запущен). Нужен, чтобы менять
-/// громкость только его аудиосессии при плавных переходах.
-pub fn soloist_pid() -> u32 {
-    read_pid()
-}
-
 fn silence(data: &[AtomicU32]) {
     for a in data {
         a.store(0f32.to_bits(), Ordering::Relaxed);

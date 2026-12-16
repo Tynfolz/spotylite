@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
-mod fade;
 mod net;
 mod oauth;
 mod player;
@@ -46,7 +45,6 @@ const CHANGELOG: &[(&str, &str, &[&str])] = &[
             "Создание плейлистов прямо из левой панели.",
             "Выбор устройства вывода звука в настройках.",
             "Переключатель треков с пометкой 18+ (explicit).",
-            "Плавный переход между треками: затухание в конце и нарастание в начале (0–12 с).",
         ],
     ),
     (
@@ -157,8 +155,6 @@ struct Settings {
     pinned: Vec<String>,
     /// Показывать треки с пометкой 18+ (explicit).
     explicit: bool,
-    /// Длительность плавного перехода между треками, секунды (0 — выключен).
-    fade: f32,
     /// Порядок плейлистов в левой панели (id), задаётся перетаскиванием.
     order: Vec<String>,
     /// Своя сортировка у каждого экрана: ключ — плейлист/страница,
@@ -182,7 +178,6 @@ impl Default for Settings {
             year_links: String::new(),
             pinned: Vec::new(),
             explicit: true,
-            fade: 4.0,
             order: Vec::new(),
             sorts: BTreeMap::new(),
         }
@@ -472,15 +467,6 @@ struct App {
     /// id плейлиста, который сейчас тянут мышью в левой панели.
     dragging: Option<String>,
 
-    /// Громкость аудиосессии Soloist — для плавных переходов между треками.
-    fade: fade::SessionFade,
-    /// URI трека, для которого уже начали нарастать.
-    fade_uri: String,
-    /// Когда началось нарастание после смены трека.
-    fade_in_at: Option<Instant>,
-    /// Последняя выставленная доля громкости (0..1).
-    fade_gain: f32,
-
     /// Фильтр по трекам внутри открытого плейлиста.
     pl_search: String,
     /// Диалог создания плейлиста.
@@ -598,10 +584,6 @@ impl App {
             settings: Settings::load(),
             settings_dirty: None,
             dragging: None,
-            fade: fade::SessionFade::new(),
-            fade_uri: String::new(),
-            fade_in_at: None,
-            fade_gain: 1.0,
             pl_search: String::new(),
             pl_dialog: false,
             pl_name: String::new(),
@@ -1748,73 +1730,6 @@ impl App {
     }
 
     // ================= основной экран =================
-    /// Плавный переход: гасим звук Spotify в конце трека и поднимаем в начале.
-    fn tick_fade(&mut self, ctx: &egui::Context) {
-        let skip = self.seeking
-            || self
-                .seek_until
-                .map(|t| Instant::now() < t)
-                .unwrap_or(false);
-        let fade_s = self.settings.fade.clamp(0.0, 12.0);
-        let active = self.screen == Screen::Main
-            && fade_s >= 0.5
-            && self.playback_ours
-            && self.playing
-            && !self.dj_talk
-            && !skip
-            && self.dur > 0
-            && self.now.is_some();
-        if !active {
-            if self.fade_gain < 1.0 {
-                self.fade.release();
-                self.fade_gain = 1.0;
-            }
-            self.fade_in_at = None;
-            self.fade_uri.clear();
-            return;
-        }
-        let fade_ms = (fade_s * 1000.0) as u32;
-
-        let uri = self.now.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
-        if uri != self.fade_uri {
-            if !self.fade_uri.is_empty() && self.fade_in_at.is_none() {
-                self.fade_in_at = Some(Instant::now());
-            }
-            self.fade_uri = uri;
-        }
-
-        let pos = self
-            .pos
-            .saturating_add(self.pos_at.elapsed().as_millis() as u32);
-        let remain = self.dur.saturating_sub(pos);
-        let mut gain = if remain < fade_ms {
-            remain as f32 / fade_ms as f32
-        } else {
-            1.0
-        };
-        // Трек кончился, а новый ещё не пришёл от Spotify — начинаем
-        // нарастание сразу, чтобы не ждать следующего опроса.
-        if remain == 0 && self.fade_in_at.is_none() {
-            self.fade_in_at = Some(Instant::now());
-        }
-        if let Some(t) = self.fade_in_at {
-            let f = t.elapsed().as_millis() as f32 / fade_ms as f32;
-            if f >= 1.0 {
-                self.fade_in_at = None;
-            } else {
-                gain = gain.min(f);
-            }
-        }
-
-        if (gain - self.fade_gain).abs() >= 0.004 || (gain >= 1.0 && self.fade_gain < 1.0) {
-            self.fade.set(visualizer::soloist_pid(), gain);
-            self.fade_gain = gain;
-        }
-        if gain < 1.0 || self.fade_in_at.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
-    }
-
     fn main_ui(&mut self, ctx: &egui::Context) {
         // Ctrl+M — мини-плеер поверх всех окон.
         if ctx.input_mut(|i| {
@@ -3966,25 +3881,6 @@ impl App {
                 changed |= ui
                     .checkbox(&mut s.explicit, "Показывать треки с пометкой 18+")
                     .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut s.fade, 0.0..=12.0)
-                            .text("Плавный переход")
-                            .suffix(" с"),
-                    )
-                    .changed();
-                ui.scope(|ui| {
-                    ui.set_max_width(640.0);
-                    ui.label(
-                        RichText::new(
-                            "0 — выключено. В конце трека громкость плавно гаснет, \
-                             в начале следующего — поднимается. Действует только на \
-                             звук Spotify (Soloist), не на всю систему.",
-                        )
-                        .size(11.5)
-                        .color(MUT),
-                    );
-                });
 
                 head(ui, "УСТРОЙСТВО ВЫВОДА");
                 if self.devices.is_empty() {
@@ -6601,7 +6497,6 @@ impl eframe::App for App {
             }
         }
         self.pump();
-        self.tick_fade(ctx);
         if std::env::var_os("SPOTYLITE_MINI").is_some() && !self.mini_open {
             self.toggle_mini();
         }
@@ -6636,19 +6531,10 @@ impl eframe::App for App {
                 // Опрос — главный расход квоты Spotify. Пока окно в фокусе,
                 // спрашиваем часто (позицию и трек); в фоне — редко, а когда
                 // окно свёрнуто, не спрашиваем вовсе.
-                let fade_ms = (self.settings.fade.clamp(0.0, 12.0) * 1000.0) as u32;
-                let near_end = fade_ms > 0
-                    && self.playback_ours
-                    && self.playing
-                    && self.dur > 0
-                    && self.dur.saturating_sub(self.pos) < fade_ms + 2500;
                 let interval = if self.fast_poll {
                     Duration::from_millis(1200)
                 } else if !focused {
                     Duration::from_secs(12)
-                } else if near_end {
-                    // Плавный переход: смену трека надо заметить быстро.
-                    Duration::from_millis(600)
                 } else if self.dj && self.playing {
                     // DJ проговаривает вставки между треками — их надо успеть поймать.
                     Duration::from_millis(1500)
