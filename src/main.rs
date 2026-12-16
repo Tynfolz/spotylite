@@ -10,7 +10,7 @@ mod visualizer;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Vec2,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +41,7 @@ const CHANGELOG: &[(&str, &str, &[&str])] = &[
         &[
             "Звоночек в верхней панели: последние треки, клик — включить.",
             "Раздел «О программе» в настройках: «Что нового» и ссылка на GitHub.",
+            "Своя сортировка у каждого плейлиста: запоминается и не сбрасывается.",
             "Поиск по названию, исполнителю и альбому внутри плейлиста.",
             "Создание плейлистов прямо из левой панели.",
             "Выбор устройства вывода звука в настройках.",
@@ -160,6 +161,10 @@ struct Settings {
     fade: f32,
     /// Порядок плейлистов в левой панели (id), задаётся перетаскиванием.
     order: Vec<String>,
+    /// Своя сортировка у каждого экрана: ключ — плейлист/страница,
+    /// значение — режим и направление. Так сортировки не сбрасываются
+    /// при переходе между плейлистами и после перезапуска.
+    sorts: BTreeMap<String, (SortMode, bool)>,
 }
 
 impl Default for Settings {
@@ -179,6 +184,7 @@ impl Default for Settings {
             explicit: true,
             fade: 4.0,
             order: Vec::new(),
+            sorts: BTreeMap::new(),
         }
     }
 }
@@ -290,7 +296,7 @@ impl ShuffleMode {
 }
 
 /// Сортировка списка треков: как в Spotify отдал, либо по полю.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SortMode {
     Default,
     Title,
@@ -376,6 +382,8 @@ struct App {
     dev_open: bool,
     /// Открыт «звоночек» справа сверху: выпадающий список новых треков.
     bell_open: bool,
+    /// Прямоугольник кнопки-звоночка: клик по нему не должен закрывать меню.
+    bell_btn_rect: Option<Rect>,
 
     key_input: String,
     device_id: Option<String>,
@@ -447,6 +455,8 @@ struct App {
     liked_busy: bool,
 
     textures: HashMap<String, egui::TextureHandle>,
+    /// Иконка GitHub — грузится один раз, из вшитого PNG.
+    github_tex: Option<egui::TextureHandle>,
     /// Когда обложка последний раз рисовалась — для вытеснения старых.
     tex_used: HashMap<String, u64>,
     tex_tick: u64,
@@ -531,6 +541,7 @@ impl App {
             devices: Vec::new(),
             dev_open: false,
             bell_open: false,
+            bell_btn_rect: None,
             key_input: String::new(),
             device_id: None,
             last_poll: Instant::now(),
@@ -578,6 +589,7 @@ impl App {
             liked_loaded: false,
             liked_busy: false,
             textures: HashMap::new(),
+            github_tex: None,
             tex_used: HashMap::new(),
             tex_tick: 0,
             requested_images: HashSet::new(),
@@ -918,6 +930,32 @@ impl App {
                     name,
                     artist,
                 });
+            }
+        }
+        // У каждого плейлиста и страницы — своя сортировка: восстанавливаем её.
+        let pref = App::sort_key(&self.view).and_then(|k| self.settings.sorts.get(&k).copied());
+        (self.sort, self.sort_desc) = pref.unwrap_or((SortMode::Default, false));
+    }
+
+    /// Ключ для запоминания сортировки экрана. `None` — экран без списка
+    /// треков, ему сортировка не нужна.
+    fn sort_key(view: &View) -> Option<String> {
+        match view {
+            View::Playlist(id, _) => Some(format!("pl:{id}")),
+            View::Liked => Some("liked".to_string()),
+            View::Album(id, _) if !id.is_empty() => Some(format!("al:{id}")),
+            View::Artist(id, _) if !id.is_empty() => Some(format!("ar:{id}")),
+            _ => None,
+        }
+    }
+
+    /// Запомнить нынешнюю сортировку за текущим экраном.
+    fn store_sort(&mut self) {
+        if let Some(k) = App::sort_key(&self.view) {
+            let pref = (self.sort, self.sort_desc);
+            if self.settings.sorts.get(&k) != Some(&pref) {
+                self.settings.sorts.insert(k, pref);
+                self.settings_dirty = Some(Instant::now());
             }
         }
     }
@@ -2514,14 +2552,18 @@ impl App {
                     });
             });
         let rect = area.response.rect;
-        if ctx.input(|i| i.pointer.any_pressed()) {
-            let inside = ctx
+        // Клик мимо закрывает меню, но клик по самому звоночку — нет:
+        // иначе меню закрывалось бы тем же нажатием, которым открылось.
+        let pressed_outside = ctx.input(|i| i.pointer.any_pressed())
+            && ctx
                 .input(|i| i.pointer.interact_pos())
-                .map(|p| rect.contains(p))
+                .map(|p| {
+                    !rect.contains(p)
+                        && !self.bell_btn_rect.map(|r| r.contains(p)).unwrap_or(false)
+                })
                 .unwrap_or(false);
-            if !inside {
-                open = false;
-            }
+        if pressed_outside {
+            open = false;
         }
         if let Some(uri) = play {
             if let Some(d) = self.device_id.clone() {
@@ -2642,10 +2684,10 @@ impl App {
                 ui.add_space(6.0);
                 // Звоночек: новые треки. Страница «Что нового» переехала
                 // вниз настроек.
-                if icon_btn_state(ui, 30.0, Icon::Bell, self.bell_open)
-                    .on_hover_text("Новые треки")
-                    .clicked()
-                {
+                let bell = icon_btn_state(ui, 30.0, Icon::Bell, self.bell_open)
+                    .on_hover_text("Новые треки");
+                self.bell_btn_rect = Some(bell.rect);
+                if bell.clicked() {
                     self.bell_open = !self.bell_open;
                     if self.bell_open {
                         self.refresh_recent();
@@ -3174,6 +3216,7 @@ impl App {
                             self.sort = SortMode::Title;
                         }
                         self.sort_desc = !self.sort_desc;
+                        self.store_sort();
                     }
                     ui.add_space(4.0);
                     egui::ComboBox::from_id_salt("sort_mode")
@@ -3184,6 +3227,7 @@ impl App {
                                 if ui.selectable_label(self.sort == m, m.label()).clicked() {
                                     self.sort = m;
                                     self.sort_desc = false;
+                                    self.store_sort();
                                 }
                             }
                         });
@@ -4097,15 +4141,20 @@ impl App {
                         self.navigate(View::New);
                     }
                     ui.add_space(8.0);
-                    // Иконка гитхаба: открывает страницу автора в браузере.
-                    if icon_btn(ui, 26.0, Icon::GitHub)
-                        .on_hover_text("Мой GitHub")
-                        .clicked()
-                    {
-                        ui.ctx().open_url(egui::OpenUrl {
-                            url: "https://github.com/Tynfolz".to_string(),
-                            new_tab: true,
-                        });
+                    // Иконка гитхаба: настоящий силуэт Octocat из assets/.
+                    if self.github_tex.is_none() {
+                        self.github_tex = decode_texture(ui.ctx(), "github-icon", GITHUB_ICON);
+                    }
+                    if let Some(tex) = &self.github_tex {
+                        if github_btn(ui, 26.0, tex)
+                            .on_hover_text("Мой GitHub")
+                            .clicked()
+                        {
+                            ui.ctx().open_url(egui::OpenUrl {
+                                url: "https://github.com/Tynfolz".to_string(),
+                                new_tab: true,
+                            });
+                        }
                     }
                 });
             });
@@ -5708,11 +5757,13 @@ enum Icon {
     Device,
     /// Звоночек: колокол.
     Bell,
-    /// Гитхаб: кошачий силуэт (упрощённый).
-    GitHub,
     /// Динамик: 0 — выключен, 1 — тихо, 2 — громко.
     Volume(u8),
 }
+
+/// Иконка GitHub — настоящий силуэт Octocat из `assets/github.png`,
+/// вшит в exe, чтобы не зависеть от файлов рядом.
+const GITHUB_ICON: &[u8] = include_bytes!("../assets/github.png");
 
 /// Псевдослучайное число 0..1 из индекса — стабильный «силуэт» эквалайзера.
 fn hash01(i: u32) -> f32 {
@@ -5725,6 +5776,19 @@ fn hash01(i: u32) -> f32 {
 
 fn icon_btn(ui: &mut egui::Ui, size: f32, icon: Icon) -> egui::Response {
     icon_btn_state(ui, size, icon, false)
+}
+
+/// Кнопка-иконка GitHub: картинка из `assets/github.png`, подсвечивается
+/// как остальные иконки (без рамки и фона).
+fn github_btn(ui: &mut egui::Ui, size: f32, tex: &egui::TextureHandle) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let col = if resp.hovered() { TXT } else { MUT };
+        let side = size * 0.82;
+        let img = egui::Image::new((tex.id(), Vec2::splat(side))).tint(col);
+        img.paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(side)));
+    }
+    resp
 }
 
 fn icon_btn_state(
@@ -5910,43 +5974,31 @@ fn icon_btn_state(
             } else {
                 MUT
             };
-            // корпус колокола: дуга купола с раструбом снизу (выпуклый контур)
-            let r = size * 0.28;
-            let mut pts = vec![egui::pos2(c.x - r * 1.3, c.y + r * 0.85)];
-            for k in 0..=14 {
-                let a = std::f32::consts::PI + std::f32::consts::PI * (k as f32 / 14.0);
-                pts.push(egui::pos2(c.x + r * a.cos(), c.y + r * 0.25 + r * a.sin()));
+            // Узкий колокол: купол-дуга, плавно расширяющийся к ободку,
+            // сам ободок и маленький язычок.
+            let dome_y = c.y - size * 0.17;
+            let r = size * 0.135;
+            let rim_y = c.y + size * 0.21;
+            let bw = size * 0.245;
+            let mut pts = Vec::with_capacity(16);
+            for k in 0..=12 {
+                let a = std::f32::consts::PI + std::f32::consts::PI * (k as f32 / 12.0);
+                pts.push(egui::pos2(c.x + r * a.cos(), dome_y + r * a.sin()));
             }
-            pts.push(egui::pos2(c.x + r * 1.3, c.y + r * 0.85));
+            pts.push(egui::pos2(c.x + bw, rim_y));
+            pts.push(egui::pos2(c.x - bw, rim_y));
             p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-            // язычок
-            p.circle_filled(egui::pos2(c.x, c.y + r * 1.12), size * 0.08, col);
-        }
-        Icon::GitHub => {
-            let col = if resp.hovered() { TXT } else { MUT };
-            // упрощённый силуэт Octocat: круглая голова с ушками
-            let r = size * 0.30;
-            p.add(egui::Shape::circle_filled(c, r, col));
-            let ear = size * 0.11;
-            for dx in [-0.55_f32, 0.55] {
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(c.x + size * dx - ear, c.y - r * 0.72),
-                        egui::pos2(c.x + size * dx + ear, c.y - r * 0.72),
-                        egui::pos2(c.x + size * dx, c.y - r * 1.55),
-                    ],
-                    col,
-                    Stroke::NONE,
-                ));
-            }
-            // хвостик снизу
-            p.line_segment(
-                [
-                    egui::pos2(c.x + r * 0.2, c.y + r * 0.9),
-                    egui::pos2(c.x + r * 1.1, c.y + r * 1.6),
-                ],
-                Stroke::new(1.6_f32, col),
+            // Ободок чуть шире корпуса — колокол не выглядит конусом.
+            p.rect_filled(
+                Rect::from_center_size(
+                    egui::pos2(c.x, rim_y),
+                    Vec2::new(size * 0.56, size * 0.07),
+                ),
+                CornerRadius::same(1),
+                col,
             );
+            // Язычок.
+            p.circle_filled(egui::pos2(c.x, rim_y + size * 0.115), size * 0.06, col);
         }
         Icon::Volume(level) => {
             let col = if resp.hovered() { TXT } else { MUT };
