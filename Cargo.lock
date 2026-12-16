@@ -3390,6 +3390,7 @@ dependencies = [
  "urlencoding",
  "wasapi",
  "webbrowser",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

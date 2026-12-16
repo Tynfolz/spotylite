@@ -150,6 +150,9 @@ pub struct Artist {
     pub top: Vec<Track>,
     #[serde(default)]
     pub albums: Vec<Album>,
+    /// Подписан ли пользователь на исполнителя (из /me/following/contains).
+    #[serde(default)]
+    pub following: bool,
     /// Данные из Spotify; false — локальная подборка из библиотеки
     /// (Spotify недоступен из региона или у трека не было id исполнителя).
     #[serde(default)]
@@ -273,6 +276,10 @@ pub enum Req {
     EditPlaylist { id: String, name: String, desc: String },
     /// Удалить плейлист (отписаться от него).
     DeletePlaylist { id: String },
+    /// Подписаться на исполнителя или отписаться от него.
+    FollowArtist { id: String, follow: bool },
+    /// Узнать, подписан ли пользователь на исполнителя (тихо, без баннера).
+    FollowStatus { id: String },
 
     // управление воспроизведением
     Devices,
@@ -351,6 +358,10 @@ pub enum Evt {
     PlaylistDeleted(String),
     /// Плейлист создан — интерфейс сразу добавляет его в список.
     PlaylistCreated(Playlist),
+    /// Подписка на исполнителя изменена: id и новое состояние.
+    ArtistFollowed(String, bool),
+    /// Состояние подписки на исполнителя (ответ на FollowStatus).
+    ArtistFollowStatus(String, bool),
 }
 
 fn track_from(v: &serde_json::Value) -> Option<Track> {
@@ -543,6 +554,7 @@ fn local_artist(id: &str, name: &str) -> Artist {
         genres: Vec::new(),
         albums: local_albums(&all),
         top,
+        following: false,
         online: false,
     }
 }
@@ -564,8 +576,13 @@ fn scope_hint(e: String, action: &str) -> String {
     let low = e.to_lowercase();
     if low.contains("scope") || low.contains("insufficient") {
         format!(
-            "Spotify не разрешил {action}: аккаунт подключён без нужного права. \
-             Открой Настройки → Аккаунт → «Переподключить Spotify» и войди заново."
+            "Spotify не разрешил {action}: не хватает прав. \
+             Настройки → Аккаунт → «Переподключить Spotify»."
+        )
+    } else if low.contains("403") || low.contains("forbidden") {
+        format!(
+            "Spotify запретил {action} (403). \
+             Переподключи Spotify: Настройки → Аккаунт."
         )
     } else {
         e
@@ -1604,6 +1621,17 @@ impl Api {
         }
 
         if a.online {
+            // Подписан ли пользователь на этого исполнителя (для кнопки).
+            if let Ok(v) = self.get(&format!(
+                "/me/following/contains?type=artist&ids={}",
+                urlencoding::encode(id)
+            )) {
+                a.following = v
+                    .as_array()
+                    .and_then(|x| x.first())
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+            }
             // 1) Официальный топ исполнителя. Новым приложениям Spotify часто
             // отвечает 403 Forbidden — тогда берём популярные треки через поиск.
             if let Ok(v) = self.get(&format!("/artists/{id}/top-tracks")) {
@@ -2693,10 +2721,7 @@ pub fn spawn(
                             }
                             Some(Evt::PlaylistUpdated(id, name, desc))
                         }
-                        Err(e) => Some(Evt::Error(scope_hint(
-                            e,
-                            "изменить сведения о плейлисте",
-                        ))),
+                        Err(e) => Some(Evt::Error(scope_hint(e, "изменить плейлист"))),
                     }
                 }
                 Req::DeletePlaylist { id } => {
@@ -2717,6 +2742,65 @@ pub fn spawn(
                             Some(Evt::PlaylistDeleted(id))
                         }
                         Err(e) => Some(Evt::Error(scope_hint(e, "удалить плейлист"))),
+                    }
+                }
+                Req::FollowArtist { id, follow } => {
+                    let path = format!(
+                        "/me/following?type=artist&ids={}",
+                        urlencoding::encode(&id)
+                    );
+                    let method = if follow {
+                        reqwest::Method::PUT
+                    } else {
+                        reqwest::Method::DELETE
+                    };
+                    // Пустое тело обязательно: без Content-Length Spotify отвечает 411.
+                    match api.request(method, &path, Some(&serde_json::json!({})), None) {
+                        Ok(_) => {
+                            eprintln!(
+                                "[artist] {}: {id}",
+                                if follow { "подписка" } else { "отписка" }
+                            );
+                            // Кэш страницы исполнителя тоже обновляем: иначе
+                            // после перезапуска без сети вернулась бы старая кнопка.
+                            let key = format!("artist_{id}");
+                            if let Some((_, mut a)) = cache_load::<Artist>(&key) {
+                                a.following = follow;
+                                cache_save(&key, &a);
+                            }
+                            Some(Evt::ArtistFollowed(id, follow))
+                        }
+                        Err(e) => Some(Evt::Error(scope_hint(
+                            e,
+                            if follow {
+                                "подписаться на исполнителя"
+                            } else {
+                                "отписаться от исполнителя"
+                            },
+                        ))),
+                    }
+                }
+                Req::FollowStatus { id } => {
+                    // Молча: из региона запрос не пройдёт, и это не ошибка,
+                    // а старая кнопка не должна мигать баннером.
+                    if id.is_empty() {
+                        None
+                    } else {
+                        let path = format!(
+                            "/me/following/contains?type=artist&ids={}",
+                            urlencoding::encode(&id)
+                        );
+                        match api.get(&path) {
+                            Ok(v) => v
+                                .as_array()
+                                .and_then(|x| x.first())
+                                .and_then(|x| x.as_bool())
+                                .map(|f| Evt::ArtistFollowStatus(id, f)),
+                            Err(e) => {
+                                eprintln!("[artist] статус подписки {id}: {e}");
+                                None
+                            }
+                        }
                     }
                 }
                 Req::CreatePlaylist {
