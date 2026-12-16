@@ -259,6 +259,14 @@ pub enum Req {
         desc: String,
         public: bool,
     },
+    /// Добавить трек в очередь воспроизведения (правый клик по треку).
+    QueueTrack { track: Track, device: String },
+    /// Добавить трек в плейлист пользователя.
+    AddToPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        uri: String,
+    },
 
     // управление воспроизведением
     Devices,
@@ -329,6 +337,8 @@ pub enum Evt {
     NewReleases(Vec<NewRelease>),
     /// Похожий трек поставлен в очередь (для подсказки в интерфейсе).
     Queued(Track),
+    /// Короткое уведомление в интерфейсе.
+    Toast(String),
     /// Плейлист создан — интерфейс сразу добавляет его в список.
     PlaylistCreated(Playlist),
 }
@@ -2573,6 +2583,54 @@ pub fn spawn(
                     api.put_or_delete(&path, like)
                         .map(|_| Some(Evt::Likes(vec![(done, like)])))
                         .unwrap_or_else(|e| Some(Evt::Error(e)))
+                }
+                Req::QueueTrack { track, device } => {
+                    let path = format!(
+                        "/me/player/queue?uri={}",
+                        urlencoding::encode(&track.uri)
+                    );
+                    match api.request(
+                        reqwest::Method::POST,
+                        &path,
+                        Some(&serde_json::json!({})),
+                        Some(&device),
+                    ) {
+                        Ok(_) => {
+                            eprintln!("[queue] в очередь: {} — {}", track.name, track.artists);
+                            Some(Evt::Queued(track))
+                        }
+                        Err(e) => Some(Evt::Error(e)),
+                    }
+                }
+                Req::AddToPlaylist {
+                    playlist_id,
+                    playlist_name,
+                    uri,
+                } => {
+                    let path = format!(
+                        "/playlists/{}/items",
+                        urlencoding::encode(&playlist_id)
+                    );
+                    let body = serde_json::json!({ "uris": [uri] });
+                    match api.request(reqwest::Method::POST, &path, Some(&body), None) {
+                        Ok(_) => {
+                            eprintln!("[playlist] добавлен трек в «{playlist_name}»");
+                            Some(Evt::Toast(format!("Добавлено в «{playlist_name}»")))
+                        }
+                        Err(e) => {
+                            let msg = if e.contains("Insufficient client scope")
+                                || e.to_lowercase().contains("scope")
+                            {
+                                "Spotify не разрешил изменить плейлист: аккаунт подключён \
+                                 без нужного права. Открой Настройки → Аккаунт → \
+                                 «Переподключить Spotify» и войди заново."
+                                    .to_string()
+                            } else {
+                                e
+                            };
+                            Some(Evt::Error(msg))
+                        }
+                    }
                 }
                 Req::CreatePlaylist {
                     user,

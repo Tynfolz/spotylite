@@ -40,6 +40,7 @@ const CHANGELOG: &[(&str, &str, &[&str])] = &[
         &[
             "Звоночек в верхней панели: новые релизы — свежие альбомы, синглы и EP, клик открывает релиз.",
             "Клик по любому исполнителю под треком открывает именно его, а не первого.",
+            "Правый клик по треку: «Играть», в очередь, в плейлист, в любимые, копировать ссылку.",
             "Раздел «О программе» в настройках: «Что нового» и ссылка на GitHub.",
             "Своя сортировка у каждого плейлиста: запоминается и не сбрасывается.",
             "Поиск по названию, исполнителю и альбому внутри плейлиста.",
@@ -323,6 +324,70 @@ impl SortMode {
     }
 }
 
+/// Контекстное меню трека (правый клик по строке списка).
+#[derive(Clone)]
+struct TrackMenu {
+    pos: egui::Pos2,
+    track: api::Track,
+    /// Открыт подраздел «Добавить в плейлист».
+    playlists: bool,
+    /// Когда меню открыли — чтобы клик, которым его открыли, не закрыл его.
+    opened: Instant,
+}
+
+/// Пункт контекстного меню: иконка слева, подпись, стрелка подраздела.
+fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, arrow: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 30.0),
+        Sense::click(),
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), CARD_HOVER);
+    }
+    let p = ui.painter();
+    if !icon.is_empty() {
+        p.text(
+            egui::pos2(rect.left() + 15.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(12.5),
+            if resp.hovered() { TXT } else { MUT },
+        );
+    }
+    let tx = rect.left() + if icon.is_empty() { 14.0 } else { 32.0 };
+    let tp = p.with_clip_rect(Rect::from_min_max(
+        egui::pos2(tx, rect.top()),
+        egui::pos2(rect.right() - 22.0, rect.bottom()),
+    ));
+    tp.text(
+        egui::pos2(tx, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(12.8),
+        TXT,
+    );
+    if arrow {
+        p.text(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "›",
+            FontId::proportional(15.0),
+            MUT,
+        );
+    }
+    resp.clicked()
+}
+
+fn menu_sep(ui: &mut egui::Ui) {
+    ui.add_space(3.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(0), Color32::from_rgb(0x25, 0x2b, 0x33));
+    ui.add_space(3.0);
+}
+
 struct App {
     ctx: egui::Context,
     screen: Screen,
@@ -485,6 +550,9 @@ struct App {
     pl_private: bool,
     pl_creating: bool,
     pl_err: Option<String>,
+
+    /// Контекстное меню трека (правый клик по строке).
+    track_menu: Option<TrackMenu>,
 }
 
 impl App {
@@ -605,6 +673,7 @@ impl App {
             pl_private: true,
             pl_creating: false,
             pl_err: None,
+            track_menu: None,
         };
         // автовход, если токен уже есть
         if let Some(t) = oauth::load() {
@@ -1174,6 +1243,7 @@ impl App {
                     self.liked_busy = false;
                     self.err = Some(e);
                 }
+                api::Evt::Toast(s) => self.toast(s),
                 api::Evt::NewReleases(list) => {
                     for r in &list {
                         self.want_image(r.image.clone());
@@ -1313,6 +1383,10 @@ impl App {
                         self.err = Some(e);
                     }
                 }
+                api::Evt::Queued(t) => {
+                    self.toast(format!("В очередь: {} — {}", t.name, t.artists));
+                }
+                api::Evt::Toast(s) => self.toast(s),
                 _ => {}
             }
         }
@@ -1844,6 +1918,7 @@ impl App {
 
         self.toast_ui(ctx);
         self.bell_ui(ctx);
+        self.track_menu_ui(ctx);
         self.window_chrome(ctx);
     }
 
@@ -2637,6 +2712,212 @@ impl App {
             open = false;
         }
         self.bell_open = open;
+    }
+
+    /// Открыть контекстное меню трека в позиции курсора.
+    fn open_track_menu(&mut self, ctx: &egui::Context, t: &api::Track) {
+        let pos = ctx
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or_else(|| ctx.screen_rect().center());
+        self.track_menu = Some(TrackMenu {
+            pos,
+            track: t.clone(),
+            playlists: false,
+            opened: Instant::now(),
+        });
+    }
+
+    /// Правый клик по треку: меню действий, как в Spotify, но без лишнего
+    /// (играть, в очередь, в плейлист, в любимые, копировать ссылку).
+    fn track_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some(menu) = self.track_menu.clone() else {
+            return;
+        };
+        enum Act {
+            Play,
+            Queue,
+            Playlists,
+            Back,
+            Like,
+            Copy,
+            AddTo(String, String),
+        }
+        let track = menu.track.clone();
+        let liked = self.liked.contains(&track.uri);
+        let playlists: Vec<(String, String)> = self
+            .playlists
+            .iter()
+            .filter(|p| !p.id.is_empty() && p.id != "local")
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
+        let mut act: Option<Act> = None;
+
+        let area = egui::Area::new(egui::Id::new("track_ctx_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.pos)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(236.0);
+                        ui.set_max_width(236.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        if menu.playlists {
+                            let (hrect, hresp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 30.0),
+                                Sense::click(),
+                            );
+                            let hresp = hresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if hresp.hovered() {
+                                ui.painter().rect_filled(
+                                    hrect,
+                                    CornerRadius::same(7),
+                                    CARD_HOVER,
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(hrect.left() + 14.0, hrect.center().y),
+                                Align2::LEFT_CENTER,
+                                "‹  Назад",
+                                FontId::proportional(12.8),
+                                TXT,
+                            );
+                            ui.painter().text(
+                                egui::pos2(hrect.right() - 10.0, hrect.center().y),
+                                Align2::RIGHT_CENTER,
+                                "В плейлист",
+                                FontId::proportional(11.0),
+                                MUT,
+                            );
+                            if hresp.clicked() {
+                                act = Some(Act::Back);
+                            }
+                            menu_sep(ui);
+                            if playlists.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Плейлистов пока нет")
+                                        .size(12.0)
+                                        .color(MUT),
+                                );
+                                ui.add_space(4.0);
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .max_height(300.0)
+                                    .id_salt("track_ctx_pl_scroll")
+                                    .show(ui, |ui| {
+                                        for (id, name) in &playlists {
+                                            if menu_item(ui, "", name, false) {
+                                                act = Some(Act::AddTo(id.clone(), name.clone()));
+                                            }
+                                        }
+                                    });
+                            }
+                        } else {
+                            if menu_item(ui, "▶", "Играть", false) {
+                                act = Some(Act::Play);
+                            }
+                            if menu_item(ui, "+", "Добавить в очередь", false) {
+                                act = Some(Act::Queue);
+                            }
+                            if menu_item(ui, "+", "Добавить в плейлист", true) {
+                                act = Some(Act::Playlists);
+                            }
+                            menu_sep(ui);
+                            if menu_item(
+                                ui,
+                                "♥",
+                                if liked {
+                                    "Убрать из любимых"
+                                } else {
+                                    "В любимые"
+                                },
+                                false,
+                            ) {
+                                act = Some(Act::Like);
+                            }
+                            menu_sep(ui);
+                            if menu_item(ui, "", "Копировать ссылку", false) {
+                                act = Some(Act::Copy);
+                            }
+                        }
+                    });
+            });
+
+        let menu_rect = area.response.rect;
+        let click_outside = ctx.input(|i| {
+            i.pointer.any_click()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !menu_rect.contains(p))
+                    .unwrap_or(false)
+        });
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close = escape
+            || (click_outside && menu.opened.elapsed() >= Duration::from_millis(120));
+        if let Some(a) = act {
+            match a {
+                Act::Play => {
+                    close = true;
+                    self.play_from(vec![track.clone()], 0);
+                }
+                Act::Queue => {
+                    close = true;
+                    if let Some(device) = self.device_id.clone() {
+                        self.ctrl(api::Req::QueueTrack {
+                            track: track.clone(),
+                            device,
+                        });
+                    } else {
+                        self.err = Some(
+                            "Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite»"
+                                .into(),
+                        );
+                    }
+                }
+                Act::Playlists => {
+                    if let Some(m) = self.track_menu.as_mut() {
+                        m.playlists = true;
+                    }
+                    close = false;
+                }
+                Act::Back => {
+                    if let Some(m) = self.track_menu.as_mut() {
+                        m.playlists = false;
+                    }
+                    close = false;
+                }
+                Act::Like => {
+                    close = true;
+                    self.req(api::Req::ToggleLike(track.uri.clone(), !liked));
+                }
+                Act::Copy => {
+                    close = true;
+                    let url = if let Some(id) = track.uri.strip_prefix("spotify:track:") {
+                        format!("https://open.spotify.com/track/{id}")
+                    } else {
+                        track.uri.clone()
+                    };
+                    ctx.copy_text(url);
+                    self.toast("Ссылка на трек скопирована");
+                }
+                Act::AddTo(id, name) => {
+                    close = true;
+                    self.req(api::Req::AddToPlaylist {
+                        playlist_id: id,
+                        playlist_name: name,
+                        uri: track.uri.clone(),
+                    });
+                }
+            }
+        }
+        if close {
+            self.track_menu = None;
+        }
     }
 
     fn topbar(&mut self, ui: &mut egui::Ui) {
@@ -4537,6 +4818,7 @@ impl App {
             egui::pos2(heart.left() - 8.0, cy + 19.0),
         );
         let mut clicked_artist: Option<(String, String)> = None;
+        let mut want_menu = false;
         let artists = t.artist_list();
         if !artists.is_empty() {
             let font = FontId::proportional(11.5);
@@ -4581,6 +4863,9 @@ impl App {
                 if aresp.clicked() {
                     clicked_artist = Some((aid.clone(), name.clone()));
                 }
+                if aresp.secondary_clicked() {
+                    want_menu = true;
+                }
                 x += w;
                 if ai + 1 < artists.len() {
                     tp.text(
@@ -4619,6 +4904,10 @@ impl App {
             .interact_pointer_pos()
             .map(|pos| heart.contains(pos))
             .unwrap_or(false);
+        if want_menu || resp.secondary_clicked() || hresp.secondary_clicked() {
+            self.open_track_menu(ui.ctx(), t);
+            return false;
+        }
         if let Some((aid, name)) = clicked_artist {
             if !name.is_empty() {
                 self.navigate(View::Artist(aid, name));
@@ -4860,7 +5149,7 @@ impl App {
         self.want_image(url.clone());
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), 46.0),
-            if clickable { Sense::click() } else { Sense::hover() },
+            Sense::click(),
         );
         if resp.hovered() && clickable {
             ui.painter()
@@ -4902,6 +5191,10 @@ impl App {
             FontId::proportional(11.5),
             MUT,
         );
+        if resp.secondary_clicked() {
+            self.open_track_menu(ui.ctx(), t);
+            return false;
+        }
         if clickable {
             resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
         } else {
