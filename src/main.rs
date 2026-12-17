@@ -37,8 +37,20 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.5",
+        "0.1.6",
         "сейчас",
+        &[
+            "Экран «Винил»: обложка превращается в крутящийся виниловый диск со скоростью 33⅓ об/мин — с бороздками, бликом, шпинделем и тонармом, который следит за прогрессом и приподнимается на паузе.",
+            "На паузе диск плавно останавливается, а при возобновлении — так же плавно раскручивается.",
+            "Экран «Постер»: кинематографичная типографика, крупное название и исполнитель на фоне обложки, наклонённая карточка-«полароид» и удобное управление внизу.",
+            "Экран «Волны»: круговой спектр из живого звука вокруг маленького вращающегося винила, столбики переливаются от зелёного к голубому.",
+            "Переключатель «Винил · Постер · Волны» вверху каждого экрана; раскладка сама подстраивается под ширину окна и открытую правую панель.",
+            "Клик по обложке в нижней панели по-прежнему открывает «Сейчас играет» (Винил).",
+        ],
+    ),
+    (
+        "0.1.5",
+        "ранее",
         &[
             "Автообновление: при запуске плеер сам проверяет свежий релиз на GitHub.",
             "Кнопка обновления в верхней панели и раздел «Обновление» в настройках: скачать новый exe, заменить файл и перезапустить плеер.",
@@ -104,8 +116,17 @@ enum View {
     Settings,
     /// «Что нового» — список изменений приложения.
     New,
-    /// Экран «Сейчас играет»: большая обложка и текст песни.
+    /// Экран «Сейчас играет»: обложка-винил и текст песни.
     NowPlaying,
+    /// «Постер»: кинематографичная типографика на фоне обложки.
+    Poster,
+    /// «Волны»: круговой спектр звука вокруг обложки.
+    Waves,
+}
+
+/// Экраны «витрины» — между ними переключают вкладки вверху экрана.
+fn is_stage(v: &View) -> bool {
+    matches!(v, View::NowPlaying | View::Poster | View::Waves)
 }
 
 /// Где в окне показывать часы (выбирается в настройках).
@@ -596,6 +617,11 @@ struct App {
     img_tries: HashMap<String, (u8, Instant)>,
     /// Живой спектр звука для полосы перемотки.
     vis: visualizer::Visualizer,
+    /// Угол поворота винила и его текущая угловая скорость (рад/с).
+    spin_angle: f32,
+    spin_speed: f32,
+    /// Сглаженные уровни полос для экрана «Волны».
+    wave_vals: Vec<f32>,
     settings: Settings,
     /// Когда настройки изменились — сохраняем чуть позже (при перетаскивании
     /// края панели не пишем файл на каждый кадр).
@@ -751,6 +777,9 @@ impl App {
             requested_images: HashSet::new(),
             img_tries: HashMap::new(),
             vis: visualizer::Visualizer::start(),
+            spin_angle: 0.0,
+            spin_speed: 0.0,
+            wave_vals: vec![0.0; visualizer::BANDS],
             settings: Settings::load(),
             settings_dirty: None,
             dragging: None,
@@ -1116,8 +1145,8 @@ impl App {
                 self.artist = None;
                 self.loading = false;
             }
-            View::NowPlaying => {
-                self.view = View::NowPlaying;
+            View::NowPlaying | View::Poster | View::Waves => {
+                self.view = v;
                 self.artist = None;
                 self.loading = false;
                 // Текст тянем сразу, чтобы экран не ждал вкладку «Текст».
@@ -4008,6 +4037,14 @@ impl App {
             self.now_playing_page(ui);
             return;
         }
+        if matches!(self.view, View::Poster) {
+            self.poster_page(ui);
+            return;
+        }
+        if matches!(self.view, View::Waves) {
+            self.waves_page(ui);
+            return;
+        }
         let (title, subtitle) = match &self.view {
             View::Home => ("Главная".to_string(), "Выбери плейлист в списке слева".to_string()),
             View::Search => (
@@ -4016,9 +4053,13 @@ impl App {
             ),
             View::Liked => ("Любимые треки".to_string(), format!("{} треков", self.tracks.len())),
             View::Playlist(_, name) => (name.clone(), format!("{} треков", self.tracks.len())),
-            View::Artist(..) | View::Album(..) | View::Settings | View::New | View::NowPlaying => {
-                (String::new(), String::new())
-            }
+            View::Artist(..)
+            | View::Album(..)
+            | View::Settings
+            | View::New
+            | View::NowPlaying
+            | View::Poster
+            | View::Waves => (String::new(), String::new()),
         };
         let in_playlist = matches!(self.view, View::Playlist(..) | View::Liked);
         let subtitle = if in_playlist && !self.pl_search.trim().is_empty() {
@@ -4758,216 +4799,499 @@ impl App {
     }
 
     /// Экран «Сейчас играет»: большая обложка, сведения о треке, управление и текст.
-    fn now_playing_page(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.label(RichText::new("Сейчас играет").size(26.0).strong().color(TXT));
-        ui.add_space(2.0);
-        let Some(t) = self.now.clone() else {
-            ui.label(
-                RichText::new(
-                    "Ничего не играет. Включи трек — здесь появятся обложка, \
-                     сведения о нём и текст песни.",
+    /// Плавно раскручивает и останавливает винил, обновляет сглаженный спектр.
+    fn tick_motion(&mut self, ctx: &egui::Context) {
+        let dt = ctx.input(|i| i.stable_dt.min(0.1));
+        // 33⅓ об/мин ≈ 3.49 рад/с. На паузе диск плавно замирает.
+        let target = if self.playing {
+            std::f32::consts::TAU * 0.5556
+        } else {
+            0.0
+        };
+        let k = 1.0 - (-dt / 0.45).exp();
+        self.spin_speed += (target - self.spin_speed) * k;
+        self.spin_angle =
+            (self.spin_angle + self.spin_speed * dt) % std::f32::consts::TAU;
+
+        // Полосы для «Волн»: быстрая атака и мягкий спад, чтобы столбики
+        // не дёргались от кадрового шума БПФ.
+        let live = self.playing && self.vis.live();
+        let t = ctx.input(|i| i.time) as f32;
+        for i in 0..visualizer::BANDS {
+            let x = i as f32 / visualizer::BANDS as f32;
+            let fallback = if self.playing {
+                // Спектр ещё не поймали — мягкая «дышащая» волна.
+                let w1 = (t * 2.6 + x * 9.0).sin().abs();
+                let w2 = (t * 1.3 - x * 5.0).sin().abs();
+                (0.16 + 0.36 * w1 * (0.45 + 0.55 * w2)) * (1.15 - x * 0.45)
+            } else {
+                // На паузе — тихое спокойное дыхание кольца.
+                0.035 + 0.03 * (x * 7.0 + t * 0.9).sin().abs()
+            };
+            let target = if live {
+                let lv = (self.vis.band(i) * 3.2).clamp(0.0, 1.0).powf(0.7);
+                // Если захват отдаёт тишину — волна всё равно остаётся живой.
+                lv.max(fallback * 0.8)
+            } else {
+                fallback
+            };
+            let v = &mut self.wave_vals[i];
+            let kk = if target > *v {
+                1.0 - (-dt / 0.045).exp()
+            } else {
+                1.0 - (-dt / 0.16).exp()
+            };
+            *v += (target - *v) * kk;
+        }
+        if is_stage(&self.view) {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Фон «витрины»: обложка текущего трека на весь экран, приглушённая
+    /// тёмным градиентом, чтобы поверх неё читался любой текст.
+    fn hero_backdrop(&mut self, ui: &egui::Ui, cover: Option<&str>, strength: u8) {
+        let rect = ui.max_rect().expand2(Vec2::new(24.0, 14.0));
+        let tex = cover.and_then(|u| self.tex(u)).map(|t| t.id());
+        let p = ui.painter().clone();
+        p.rect_filled(rect, 0.0, Color32::from_rgb(0x0b, 0x0d, 0x10));
+        if let Some(id) = tex {
+            p.image(
+                id,
+                rect,
+                uv_full(),
+                Color32::from_rgba_unmultiplied(255, 255, 255, strength),
+            );
+        } else {
+            // Пока обложки нет — мягкое зелёное свечение в центре.
+            for (k, a) in [(0.95_f32, 10_u8), (0.70, 14), (0.45, 18)] {
+                let r = Rect::from_center_size(
+                    rect.center(),
+                    Vec2::new(rect.width() * k, rect.height() * k),
+                );
+                p.rect_filled(
+                    r,
+                    CornerRadius::same(200),
+                    Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, a),
+                );
+            }
+        }
+        // Сверху чуть затемняем, снизу — плотно (там панель управления).
+        paint_vgrad(
+            &p,
+            rect,
+            Color32::from_rgba_unmultiplied(8, 10, 13, 110),
+            Color32::from_rgba_unmultiplied(8, 10, 13, 220),
+        );
+        // Слева темнее — там обычно текст.
+        paint_hgrad(
+            &p,
+            rect,
+            Color32::from_rgba_unmultiplied(8, 10, 13, 110),
+            Color32::from_rgba_unmultiplied(8, 10, 13, 26),
+        );
+    }
+
+    /// Переключатель экранов «витрины»: Винил · Постер · Волны.
+    fn screen_tabs(&mut self, ui: &mut egui::Ui, active: View) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (label, v) in [
+                ("Винил", View::NowPlaying),
+                ("Постер", View::Poster),
+                ("Волны", View::Waves),
+            ] {
+                let on = active == v;
+                let col = if on {
+                    Color32::from_rgb(0x07, 0x0a, 0x0d)
+                } else {
+                    Color32::from_rgb(0xe4, 0xe9, 0xef)
+                };
+                let fill = if on {
+                    ACCENT
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                };
+                let b = egui::Button::new(
+                    RichText::new(label).size(12.5).strong().color(col),
                 )
-                .size(13.0)
-                .color(MUT),
+                .fill(fill)
+                .corner_radius(14)
+                .min_size(Vec2::new(78.0, 28.0));
+                if ui.add(b).clicked() && !on {
+                    self.open_view(v);
+                }
+            }
+        });
+    }
+
+    /// Открыть исполнителя из имени под треком.
+    fn artist_links(
+        &mut self,
+        ui: &mut egui::Ui,
+        artists: &[(String, String)],
+        size: f32,
+        color: Color32,
+    ) -> Option<(String, String)> {
+        let mut click = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (ai, (aname, aid)) in artists.iter().enumerate() {
+                if ai > 0 {
+                    ui.label(RichText::new(",").size(size).color(MUT));
+                }
+                let a = ui.add(
+                    egui::Label::new(RichText::new(aname).size(size).color(color))
+                        .sense(Sense::click()),
+                );
+                if a.on_hover_text("Открыть исполнителя")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    click = Some((aid.clone(), aname.clone()));
+                }
+            }
+        });
+        click
+    }
+
+    /// Строка «Альбом · …» — кликабельна, ведёт на релиз.
+    fn album_link(&self, ui: &mut egui::Ui, t: &api::Track, size: f32, color: Color32) -> bool {
+        if t.album.is_empty() {
+            return false;
+        }
+        let a = ui.add(
+            egui::Label::new(
+                RichText::new(format!("Альбом · {}", t.album))
+                    .size(size)
+                    .color(color),
+            )
+            .sense(Sense::click()),
+        );
+        a.on_hover_text("Открыть релиз")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    }
+
+    /// Обрабатывает клик или протяжку по полосе перемотки.
+    fn seek_from_pointer(&mut self, resp: &egui::Response, rect: Rect) {
+        let dur = self.dur.max(1);
+        if resp.is_pointer_button_down_on() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let f = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                self.seeking = true;
+                self.pos = (f * dur as f32) as u32;
+                self.pos_at = Instant::now();
+            }
+        }
+        if resp.clicked() || resp.drag_stopped() {
+            self.seeking = false;
+            self.seek_until = Some(Instant::now() + Duration::from_secs(2));
+            self.pos_at = Instant::now();
+            let ms = self.pos;
+            if let Some(d) = self.cmd_device() {
+                self.ctrl(api::Req::Seek(d, ms));
+                self.poll_soon();
+            }
+        }
+    }
+
+    /// Аккуратная полоса перемотки для «витрины»: тонкая линия, зелёная
+    /// сыгранная часть, круглый бегунок и время по краям.
+    fn hero_progress(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width().clamp(160.0, 560.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click_and_drag());
+        self.seek_from_pointer(&resp, rect);
+        let dur = self.dur.max(1);
+        let played = if self.seeking { self.pos } else { self.shown_pos() };
+        let frac = (played as f32 / dur as f32).clamp(0.0, 1.0);
+        let p = ui.painter();
+        let line = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
+        p.rect_filled(
+            line,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+        );
+        if frac > 0.0 {
+            let fill_w = (line.width() * frac).max(4.0);
+            let fill = Rect::from_min_size(line.min, Vec2::new(fill_w, 4.0));
+            p.rect_filled(fill, CornerRadius::same(2), ACCENT);
+        }
+        let kx = line.left() + line.width() * frac;
+        let kr = if resp.hovered() || self.seeking {
+            6.5
+        } else {
+            4.5
+        };
+        p.circle_filled(egui::pos2(kx, rect.center().y), kr, TXT);
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        ui.add_space(2.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.label(RichText::new(fmt_time(played)).size(11.5).color(MUT));
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(fmt_time(dur)).size(11.5).color(MUT));
+                    },
+                );
+            },
+        );
+    }
+
+    /// Рисует вращающийся винил и тонарм в квадрате `disc_rect`.
+    fn paint_disc(
+        &self,
+        ui: &egui::Ui,
+        disc_rect: Rect,
+        tex: Option<egui::TextureId>,
+        angle: f32,
+        letter: &str,
+        playing: bool,
+    ) {
+        let p = ui.painter();
+        paint_vinyl(p, disc_rect, tex, angle, letter);
+        let prog = if self.dur > 0 {
+            (self.shown_pos() as f32 / self.dur as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        paint_tonearm(p, disc_rect, prog, playing);
+    }
+
+    /// Сведения о треке рядом с винилом: название, исполнители, альбом,
+    /// перемотка и управление.
+    fn vinyl_info(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &api::Track,
+        artists: &[(String, String)],
+        liked: bool,
+        playing: bool,
+        artist_click: &mut Option<(String, String)>,
+        album_click: &mut bool,
+        title_size: f32,
+    ) {
+        let (status, status_col) = if playing {
+            ("●  СЕЙЧАС ИГРАЕТ", ACCENT)
+        } else {
+            ("❚❚  ПАУЗА", Color32::from_rgb(0xd4, 0xdb, 0xe3))
+        };
+        ui.label(
+            RichText::new(status)
+                .size(11.0)
+                .strong()
+                .color(status_col),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&t.name).size(title_size).strong().color(TXT),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        let soft = Color32::from_rgb(0xd4, 0xdb, 0xe3);
+        if artists.is_empty() {
+            if !t.artists.is_empty() {
+                ui.label(RichText::new(&t.artists).size(16.0).color(soft));
+            }
+        } else if let Some(c) = self.artist_links(ui, artists, 16.0, soft) {
+            *artist_click = Some(c);
+        }
+        if !t.album.is_empty() {
+            ui.add_space(6.0);
+            if self.album_link(ui, t, 13.5, Color32::from_rgb(0xc2, 0xca, 0xd4)) {
+                *album_click = true;
+            }
+        }
+        let mut meta: Vec<String> = Vec::new();
+        if let Some(y) = t.release_year {
+            meta.push(y.to_string());
+        }
+        if t.duration_ms > 0 {
+            meta.push(fmt_time(t.duration_ms));
+        }
+        if !meta.is_empty() {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(meta.join("  ·  ")).size(12.5).color(MUT),
+            );
+        }
+        ui.add_space(14.0);
+        self.hero_progress(ui);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let lb = glass_glyph_btn(ui, 40.0, if liked { "♥" } else { "♡" }, liked);
+            if lb
+                .on_hover_text(if liked {
+                    "Убрать из любимых"
+                } else {
+                    "Добавить в любимые треки"
+                })
+                .clicked()
+            {
+                self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
+            }
+            let prev = glass_icon_btn(ui, 40.0, Icon::Prev, false);
+            if prev.on_hover_text("Предыдущий трек").clicked() {
+                self.skip_track(false);
+            }
+            let play = glass_icon_btn(
+                ui,
+                56.0,
+                if self.playing { Icon::Pause } else { Icon::Play },
+                true,
+            );
+            if play
+                .on_hover_text(if self.playing { "Пауза" } else { "Играть" })
+                .clicked()
+            {
+                self.media_toggle_play();
+            }
+            let next = glass_icon_btn(ui, 40.0, Icon::Next, false);
+            if next.on_hover_text("Следующий трек").clicked() {
+                self.skip_track(true);
+            }
+        });
+    }
+
+    fn now_playing_page(&mut self, ui: &mut egui::Ui) {
+        self.tick_motion(ui.ctx());
+        let Some(t) = self.now.clone() else {
+            self.hero_backdrop(ui, None, 0);
+            self.screen_tabs(ui, View::NowPlaying);
+            immersive_empty(
+                ui,
+                "Включи трек — и обложка превратится в крутящийся винил.",
             );
             return;
         };
         let cover_url = t.image_big.clone().or_else(|| t.image.clone());
         self.want_image(cover_url.clone());
         self.want_image(t.image.clone());
+        self.hero_backdrop(ui, cover_url.as_deref(), 118);
+        self.screen_tabs(ui, View::NowPlaying);
+
         let liked = self.liked.contains(&t.uri);
         let artists = t.artist_list();
         let mut artist_click: Option<(String, String)> = None;
         let mut album_click = false;
+        let tex_id = cover_url
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        let angle = self.spin_angle;
+        let playing = self.playing;
+        let letter: String = t.name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        let avail_w = ui.available_width();
+        let wide = avail_w >= 640.0;
+        let disc_sz = if wide {
+            (avail_w * 0.34).clamp(250.0, 330.0)
+        } else {
+            (avail_w * 0.62).clamp(190.0, 280.0)
+        };
+        let art_box = disc_sz + 56.0;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .id_salt("now_playing")
+            .id_salt("now_vinyl")
             .show(ui, |ui| {
-                ui.add_space(10.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(18.0, 8.0);
-                    let (cover, _) =
-                        ui.allocate_exact_size(Vec2::splat(232.0), Sense::hover());
-                    let tex = cover_url
-                        .as_deref()
-                        .and_then(|u| self.tex(u))
-                        .map(|tex| tex.id());
-                    match tex {
-                        Some(tex) => {
-                            ui.painter()
-                                .image(tex, cover, uv_full(), Color32::WHITE);
-                        }
-                        None => {
-                            let p = ui.painter();
-                            p.rect_filled(cover, CornerRadius::same(12), CARD);
-                            let letter: String = t.name.chars().take(1).collect();
-                            p.text(
-                                cover.center(),
-                                Align2::CENTER_CENTER,
-                                letter,
-                                FontId::proportional(84.0),
-                                MUT,
-                            );
-                        }
-                    }
-                    ui.vertical(|ui| {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("ТРЕК").size(11.0).strong().color(MUT),
+                ui.add_space(8.0);
+                if wide {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(14.0, 0.0);
+                        let (area, _) =
+                            ui.allocate_exact_size(Vec2::splat(art_box), Sense::hover());
+                        let disc_rect = Rect::from_center_size(
+                            area.center() + Vec2::new(-8.0, 6.0),
+                            Vec2::splat(disc_sz),
                         );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&t.name)
-                                .size(26.0)
-                                .strong()
-                                .color(TXT),
+                        self.paint_disc(
+                            ui, disc_rect, tex_id, angle, &letter, playing,
                         );
-                        ui.add_space(6.0);
-                        if artists.is_empty() {
-                            ui.label(RichText::new(&t.artists).size(15.0).color(MUT));
-                        } else {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                for (ai, (aname, aid)) in artists.iter().enumerate() {
-                                    if ai > 0 {
-                                        ui.label(
-                                            RichText::new(",").size(15.0).color(MUT),
-                                        );
-                                    }
-                                    let a = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(aname)
-                                                .size(15.0)
-                                                .color(TXT),
-                                        )
-                                        .sense(Sense::click()),
-                                    );
-                                    if a.on_hover_text("Открыть исполнителя")
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        artist_click = Some((aid.clone(), aname.clone()));
-                                    }
-                                }
-                            });
-                        }
-                        if !t.album.is_empty() {
-                            ui.add_space(4.0);
-                            let a = ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("Альбом: {}", t.album))
-                                        .size(13.0)
-                                        .color(MUT),
-                                )
-                                .sense(Sense::click()),
-                            );
-                            if a.on_hover_text("Открыть релиз")
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                album_click = true;
-                            }
-                        }
-                        let mut meta: Vec<String> = Vec::new();
-                        if let Some(y) = t.release_year {
-                            meta.push(y.to_string());
-                        }
-                        if t.duration_ms > 0 {
-                            meta.push(fmt_time(t.duration_ms));
-                        }
-                        if !meta.is_empty() {
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(meta.join(" · ")).size(12.0).color(MUT),
-                            );
-                        }
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            let pb = egui::Button::new(
-                                RichText::new(if self.playing {
-                                    "⏸  Пауза"
-                                } else {
-                                    "▶  Играть"
-                                })
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::BLACK),
-                            )
-                            .fill(ACCENT)
-                            .corner_radius(18)
-                            .min_size(Vec2::new(116.0, 36.0));
-                            if ui.add(pb).clicked() {
-                                self.media_toggle_play();
-                            }
-                            ui.add_space(2.0);
-                            if icon_btn(ui, 34.0, Icon::Prev)
-                                .on_hover_text("Предыдущий трек")
-                                .clicked()
-                            {
-                                self.skip_track(false);
-                            }
-                            if icon_btn(ui, 34.0, Icon::Next)
-                                .on_hover_text("Следующий трек")
-                                .clicked()
-                            {
-                                self.skip_track(true);
-                            }
+                        ui.vertical(|ui| {
                             ui.add_space(6.0);
-                            let lb = egui::Button::new(
-                                RichText::new(if liked {
-                                    "♥  В любимых"
-                                } else {
-                                    "♡  В любимые"
-                                })
-                                .size(12.5)
-                                .color(if liked { ACCENT } else { TXT }),
-                            )
-                            .fill(CARD)
-                            .corner_radius(16)
-                            .min_size(Vec2::new(124.0, 32.0));
-                            if ui
-                                .add(lb)
-                                .on_hover_text(if liked {
-                                    "Убрать из любимых"
-                                } else {
-                                    "Добавить в любимые треки"
-                                })
-                                .clicked()
-                            {
-                                self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
-                            }
+                            self.vinyl_info(
+                                ui,
+                                &t,
+                                &artists,
+                                liked,
+                                playing,
+                                &mut artist_click,
+                                &mut album_click,
+                                34.0,
+                            );
                         });
                     });
-                });
-                ui.add_space(18.0);
-                ui.separator();
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Текст песни").size(18.0).strong().color(TXT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("Обновить")
-                            .on_hover_text("Найти текст заново")
-                            .clicked()
-                        {
-                            self.refresh_lyrics();
-                        }
+                } else {
+                    ui.vertical_centered(|ui| {
+                        let (area, _) =
+                            ui.allocate_exact_size(Vec2::splat(art_box), Sense::hover());
+                        let disc_rect = Rect::from_center_size(
+                            area.center() + Vec2::new(-8.0, 6.0),
+                            Vec2::splat(disc_sz),
+                        );
+                        self.paint_disc(
+                            ui, disc_rect, tex_id, angle, &letter, playing,
+                        );
                     });
-                });
-                ui.add_space(6.0);
-                let h = (ui.available_height() - 8.0).clamp(260.0, 420.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.lyrics_body(ui, BG, "np_lyrics");
-                    },
-                );
-                ui.add_space(16.0);
+                    ui.add_space(8.0);
+                    self.vinyl_info(
+                        ui,
+                        &t,
+                        &artists,
+                        liked,
+                        playing,
+                        &mut artist_click,
+                        &mut album_click,
+                        26.0,
+                    );
+                }
+                ui.add_space(14.0);
+                // Текст песни в полупрозрачной «стеклянной» карточке.
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(10, 12, 16, 150))
+                    .corner_radius(18)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                    ))
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Текст песни")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(TXT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("Обновить")
+                                        .on_hover_text("Найти текст заново")
+                                        .clicked()
+                                    {
+                                        self.refresh_lyrics();
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 196.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| self.lyrics_body(ui, BG, "np_lyrics"),
+                        );
+                    });
+                ui.add_space(10.0);
             });
 
         if let Some((id, name)) = artist_click {
@@ -4978,6 +5302,413 @@ impl App {
             if let Some(aid) = t.album_id.clone() {
                 self.navigate(View::Album(aid, t.album.clone()));
             }
+        }
+    }
+
+    /// «Постер»: крупная типографика слева, наклонённая карточка обложки
+    /// справа, на размытом фоне из той же обложки.
+    fn poster_page(&mut self, ui: &mut egui::Ui) {
+        self.tick_motion(ui.ctx());
+        let Some(t) = self.now.clone() else {
+            self.hero_backdrop(ui, None, 0);
+            self.screen_tabs(ui, View::Poster);
+            immersive_empty(ui, "Включи трек — и здесь появится постер.");
+            return;
+        };
+        let cover_url = t.image_big.clone().or_else(|| t.image.clone());
+        self.want_image(cover_url.clone());
+        self.want_image(t.image.clone());
+        self.hero_backdrop(ui, cover_url.as_deref(), 150);
+        self.screen_tabs(ui, View::Poster);
+
+        let tex_id = cover_url
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        let letter: String = t.name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        let liked = self.liked.contains(&t.uri);
+        let artists = t.artist_list();
+        let mut artist_click: Option<(String, String)> = None;
+        let mut album_click = false;
+
+        let area = ui.available_rect_before_wrap();
+        let w = area.width();
+        let h = area.height();
+        let p = ui.painter().clone();
+
+        let show_cover = w > 640.0;
+        let text_w = if show_cover { w * 0.60 } else { w - 10.0 };
+        // Под текстом — мягкое затемнение, чтобы буквы не спорили с фоном.
+        paint_hgrad(
+            &p,
+            Rect::from_min_size(area.left_top(), Vec2::new(text_w, h)),
+            Color32::from_rgba_unmultiplied(7, 9, 12, 150),
+            Color32::from_rgba_unmultiplied(7, 9, 12, 0),
+        );
+
+        let cover_sz = (h * 0.50).min(w * 0.30).clamp(170.0, 300.0);
+        if show_cover {
+            let center = egui::pos2(
+                area.right() - cover_sz * 0.60 - 10.0,
+                area.top() + h * 0.46,
+            );
+            paint_tilted_cover(&p, center, cover_sz, -0.075, tex_id, &letter);
+            p.text(
+                egui::pos2(area.right() - 14.0, area.bottom() - 10.0),
+                Align2::RIGHT_BOTTOM,
+                "SPOTYLITE  ·  NOW PLAYING",
+                FontId::proportional(10.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+            );
+        }
+
+        let top = area.top() + (h * 0.055).clamp(4.0, 26.0);
+        let bottom = area.bottom() - (h * 0.045).clamp(6.0, 20.0);
+        let text_rect = Rect::from_min_max(
+            egui::pos2(area.left() + 2.0, top),
+            egui::pos2(area.left() + text_w.min(w - 6.0), bottom),
+        );
+        let big = (w * 0.058).clamp(34.0, 64.0);
+        let nchars = t.name.chars().count();
+        let title_sz = if nchars > 34 {
+            big * 0.62
+        } else if nchars > 22 {
+            big * 0.82
+        } else {
+            big
+        };
+
+        // --- типографика ---
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (tag, _) =
+                        ui.allocate_exact_size(Vec2::new(118.0, 22.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(tag, CornerRadius::same(11), ACCENT);
+                    ui.painter().text(
+                        tag.center(),
+                        Align2::CENTER_CENTER,
+                        "СЕЙЧАС ИГРАЕТ",
+                        FontId::proportional(10.5),
+                        Color32::from_rgb(0x07, 0x0a, 0x0d),
+                    );
+                    ui.label(
+                        RichText::new("SIDE A")
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::from_rgba_unmultiplied(255, 255, 255, 140)),
+                    );
+                });
+                ui.add_space((h * 0.065).clamp(10.0, 34.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&t.name).size(title_sz).strong().color(TXT),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                let (bar, _) =
+                    ui.allocate_exact_size(Vec2::new(52.0, 4.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), ACCENT);
+                ui.add_space(12.0);
+                let soft = Color32::from_rgb(0xe6, 0xeb, 0xf1);
+                if artists.is_empty() {
+                    if !t.artists.is_empty() {
+                        ui.label(RichText::new(&t.artists).size(21.0).color(soft));
+                    }
+                } else if let Some(c) = self.artist_links(ui, &artists, 21.0, soft) {
+                    artist_click = Some(c);
+                }
+                if !t.album.is_empty() {
+                    ui.add_space(6.0);
+                    if self.album_link(
+                        ui,
+                        &t,
+                        if show_cover { 13.5 } else { 12.5 },
+                        Color32::from_rgb(0xc2, 0xca, 0xd4),
+                    ) {
+                        album_click = true;
+                    }
+                }
+                let mut meta: Vec<String> = Vec::new();
+                if let Some(y) = t.release_year {
+                    meta.push(y.to_string());
+                }
+                if t.duration_ms > 0 {
+                    meta.push(fmt_time(t.duration_ms));
+                }
+                if !meta.is_empty() {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(meta.join("  ·  ")).size(12.5).color(MUT),
+                    );
+                }
+            },
+        );
+
+        // --- перемотка и управление внизу слева ---
+        let ctrl_rect = Rect::from_min_max(
+            egui::pos2(area.left() + 2.0, bottom - 96.0),
+            egui::pos2(area.left() + text_w.min(w - 6.0), bottom),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(ctrl_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                self.hero_progress(ui);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let lb =
+                        glass_glyph_btn(ui, 38.0, if liked { "♥" } else { "♡" }, liked);
+                    if lb
+                        .on_hover_text(if liked {
+                            "Убрать из любимых"
+                        } else {
+                            "Добавить в любимые треки"
+                        })
+                        .clicked()
+                    {
+                        self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
+                    }
+                    let prev = glass_icon_btn(ui, 38.0, Icon::Prev, false);
+                    if prev.on_hover_text("Предыдущий трек").clicked() {
+                        self.skip_track(false);
+                    }
+                    let play = glass_icon_btn(
+                        ui,
+                        52.0,
+                        if self.playing { Icon::Pause } else { Icon::Play },
+                        true,
+                    );
+                    if play
+                        .on_hover_text(if self.playing { "Пауза" } else { "Играть" })
+                        .clicked()
+                    {
+                        self.media_toggle_play();
+                    }
+                    let next = glass_icon_btn(ui, 38.0, Icon::Next, false);
+                    if next.on_hover_text("Следующий трек").clicked() {
+                        self.skip_track(true);
+                    }
+                });
+            },
+        );
+
+        if let Some((id, name)) = artist_click {
+            if !name.is_empty() {
+                self.navigate(View::Artist(id, name));
+            }
+        } else if album_click {
+            if let Some(aid) = t.album_id.clone() {
+                self.navigate(View::Album(aid, t.album.clone()));
+            }
+        }
+    }
+
+    /// «Волны»: круговой спектр звука вокруг вращающегося винила.
+    fn waves_page(&mut self, ui: &mut egui::Ui) {
+        self.tick_motion(ui.ctx());
+        let Some(t) = self.now.clone() else {
+            self.hero_backdrop(ui, None, 0);
+            self.screen_tabs(ui, View::Waves);
+            immersive_empty(ui, "Включи трек — спектр оживёт вокруг обложки.");
+            return;
+        };
+        let cover_url = t.image_big.clone().or_else(|| t.image.clone());
+        self.want_image(cover_url.clone());
+        self.want_image(t.image.clone());
+        self.hero_backdrop(ui, cover_url.as_deref(), 88);
+        self.screen_tabs(ui, View::Waves);
+
+        let tex_id = cover_url
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        let angle = self.spin_angle;
+        let letter: String = t.name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        let liked = self.liked.contains(&t.uri);
+        let area = ui.available_rect_before_wrap();
+        let w = area.width();
+        let cx = area.center().x;
+        let p = ui.painter().clone();
+
+        // Вертикальная раскладка: кольцо сверху, затем название, исполнитель,
+        // перемотка и управление.
+        let ctrl_y = area.bottom() - 36.0;
+        let prog_y = ctrl_y - 62.0;
+        let title_y = prog_y - 58.0;
+        let artist_y = prog_y - 30.0;
+        let top_limit = area.top() + 4.0;
+        let bottom_limit = (title_y - 34.0).max(top_limit + 40.0);
+        let cy = (top_limit + bottom_limit) * 0.5;
+        let span = ((bottom_limit - top_limit) * 0.5)
+            .min(w * 0.36)
+            .clamp(58.0, 240.0);
+        let r_cover = (span * 0.34).clamp(44.0, 92.0);
+        let ring = r_cover + 12.0;
+        let bar_max = (span - ring).max(16.0);
+        let center = egui::pos2(cx, cy);
+
+        // Мягкое радиальное зелёное свечение позади кольца.
+        paint_radial_glow(
+            &p,
+            center,
+            span * 1.7 + 40.0,
+            Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 54),
+            Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 0),
+        );
+
+        // Круговой спектр: 96 столбиков, симметрично по обе стороны круга.
+        let n = 96usize;
+        let half = n / 2;
+        let bands = self.wave_vals.len().max(2);
+        let cool = Color32::from_rgb(0x5e, 0xd0, 0xff);
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU
+                - std::f32::consts::FRAC_PI_2;
+            let bi = if i < half { i } else { n - 1 - i };
+            let bf = bi as f32 / (half.max(2) - 1) as f32 * (bands - 1) as f32;
+            let b0 = (bf.floor() as usize).min(bands - 1);
+            let b1 = (b0 + 1).min(bands - 1);
+            let bt = bf - b0 as f32;
+            let v = (self.wave_vals[b0] * (1.0 - bt) + self.wave_vals[b1] * bt)
+                .clamp(0.0, 1.0);
+            let len = 3.0 + bar_max * v.powf(1.15);
+            let dir = Vec2::new(a.cos(), a.sin());
+            let p0 = egui::pos2(center.x + dir.x * ring, center.y + dir.y * ring);
+            let p1 = egui::pos2(p0.x + dir.x * len, p0.y + dir.y * len);
+            let col = mix_color(ACCENT, cool, v * 0.85).gamma_multiply(0.42 + 0.58 * v);
+            p.line_segment([p0, p1], Stroke::new(3.2_f32, col));
+        }
+        p.circle_stroke(
+            center,
+            r_cover + 5.0,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+        );
+        // В центре — тот же винил, только меньше.
+        let disc_rect = Rect::from_center_size(center, Vec2::splat(r_cover * 2.0));
+        paint_vinyl(&p, disc_rect, tex_id, angle, &letter);
+
+        // Название и исполнитель.
+        let mut name = t.name.clone();
+        if name.chars().count() > 42 {
+            name = name.chars().take(41).collect::<String>() + "…";
+        }
+        p.text(
+            egui::pos2(cx, title_y),
+            Align2::CENTER_CENTER,
+            &name,
+            FontId::proportional(24.0),
+            TXT,
+        );
+        let mut art = t.artists.clone();
+        if art.chars().count() > 58 {
+            art = art.chars().take(57).collect::<String>() + "…";
+        }
+        p.text(
+            egui::pos2(cx, artist_y),
+            Align2::CENTER_CENTER,
+            &art,
+            FontId::proportional(14.0),
+            Color32::from_rgb(0xd0, 0xd8, 0xe1),
+        );
+
+        // Перемотка.
+        let pw = (w * 0.5).clamp(200.0, 520.0);
+        let prog_rect =
+            Rect::from_center_size(egui::pos2(cx, prog_y), Vec2::new(pw, 20.0));
+        let presp =
+            ui.interact(prog_rect, ui.id().with("waves_progress"), Sense::click_and_drag());
+        self.seek_from_pointer(&presp, prog_rect);
+        let dur = self.dur.max(1);
+        let played = if self.seeking { self.pos } else { self.shown_pos() };
+        let frac = (played as f32 / dur as f32).clamp(0.0, 1.0);
+        let line = Rect::from_center_size(
+            egui::pos2(cx, prog_y),
+            Vec2::new(prog_rect.width(), 4.0),
+        );
+        p.rect_filled(
+            line,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+        );
+        if frac > 0.0 {
+            let fill = Rect::from_min_size(
+                line.min,
+                Vec2::new((line.width() * frac).max(4.0), 4.0),
+            );
+            p.rect_filled(fill, CornerRadius::same(2), ACCENT);
+        }
+        let kx = line.left() + line.width() * frac;
+        let kr = if presp.hovered() || self.seeking { 6.5 } else { 4.5 };
+        p.circle_filled(egui::pos2(kx, prog_y), kr, TXT);
+        p.text(
+            egui::pos2(line.left(), prog_y + 13.0),
+            Align2::LEFT_CENTER,
+            fmt_time(played),
+            FontId::proportional(11.0),
+            MUT,
+        );
+        p.text(
+            egui::pos2(line.right(), prog_y + 13.0),
+            Align2::RIGHT_CENTER,
+            fmt_time(dur),
+            FontId::proportional(11.0),
+            MUT,
+        );
+
+        // Кнопки управления.
+        let sp = (w * 0.16).clamp(40.0, 58.0);
+        let play_rect =
+            Rect::from_center_size(egui::pos2(cx, ctrl_y), Vec2::splat(56.0));
+        let prev_rect =
+            Rect::from_center_size(egui::pos2(cx - sp, ctrl_y), Vec2::splat(42.0));
+        let next_rect =
+            Rect::from_center_size(egui::pos2(cx + sp, ctrl_y), Vec2::splat(42.0));
+        let like_rect = Rect::from_center_size(
+            egui::pos2(cx - sp - 66.0, ctrl_y),
+            Vec2::splat(42.0),
+        );
+        let like_r = ui.interact(like_rect, ui.id().with("waves_like"), Sense::click());
+        paint_round_glyph(
+            &p,
+            like_rect,
+            if liked { "♥" } else { "♡" },
+            liked,
+            like_r.hovered(),
+        );
+        let prev_r = ui.interact(prev_rect, ui.id().with("waves_prev"), Sense::click());
+        paint_transport_btn(&p, prev_rect, Icon::Prev, prev_r.hovered(), false);
+        let play_r = ui.interact(play_rect, ui.id().with("waves_play"), Sense::click());
+        paint_transport_btn(
+            &p,
+            play_rect,
+            if self.playing { Icon::Pause } else { Icon::Play },
+            play_r.hovered(),
+            true,
+        );
+        let next_r = ui.interact(next_rect, ui.id().with("waves_next"), Sense::click());
+        paint_transport_btn(&p, next_rect, Icon::Next, next_r.hovered(), false);
+
+        if like_r.clicked() {
+            self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
+        }
+        if prev_r.clicked() {
+            self.skip_track(false);
+        }
+        if play_r.clicked() {
+            self.media_toggle_play();
+        }
+        if next_r.clicked() {
+            self.skip_track(true);
         }
     }
 
@@ -6112,7 +6843,7 @@ impl App {
     fn maybe_lyrics(&mut self) {
         let wants = (self.queue_open && self.panel == PanelTab::Lyrics)
             || self.mini_open
-            || matches!(self.view, View::NowPlaying);
+            || is_stage(&self.view);
         if !wants || self.lyrics_loading {
             return;
         }
@@ -7227,6 +7958,492 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// Вертикальный градиент на прямоугольнике (цвета с альфой).
+fn paint_vgrad(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Горизонтальный градиент: слева `left`, справа `right`.
+fn paint_hgrad(p: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), left);
+    mesh.colored_vertex(rect.right_top(), right);
+    mesh.colored_vertex(rect.left_bottom(), left);
+    mesh.colored_vertex(rect.right_bottom(), right);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Радиальное свечение: цвет в центре плавно растворяется к краю круга.
+fn paint_radial_glow(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    inner: Color32,
+    outer: Color32,
+) {
+    let seg = 72usize;
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, inner);
+    for i in 0..=seg {
+        let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+        mesh.colored_vertex(
+            egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius),
+            outer,
+        );
+    }
+    for i in 0..seg as u32 {
+        mesh.add_triangle(0, i + 1, i + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Смешивает два цвета: t = 0 → a, t = 1 → b.
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// Полупрозрачный «стеклянный» круг для кнопок поверх фона.
+fn paint_glass_circle(p: &egui::Painter, rect: Rect, hovered: bool) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    let bg = if hovered {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+    };
+    p.circle_filled(c, r, bg);
+    p.circle_stroke(
+        c,
+        r - 0.5,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+    );
+}
+
+/// Круглая кнопка с текстовым глифом (сердце и т.п.) в заданном прямоугольнике.
+fn paint_round_glyph(
+    p: &egui::Painter,
+    rect: Rect,
+    glyph: &str,
+    active: bool,
+    hovered: bool,
+) {
+    paint_glass_circle(p, rect, hovered);
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    let col = if active {
+        ACCENT
+    } else if hovered {
+        TXT
+    } else {
+        Color32::from_rgb(0xdf, 0xe5, 0xec)
+    };
+    p.text(
+        c,
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(r * 0.95),
+        col,
+    );
+}
+
+/// Кнопка управления (играть/пауза, вперёд/назад) в заданном прямоугольнике:
+/// основная — акцентный круг, остальные — «стеклянные» кружки.
+fn paint_transport_btn(
+    p: &egui::Painter,
+    rect: Rect,
+    icon: Icon,
+    hovered: bool,
+    primary: bool,
+) {
+    let c = rect.center();
+    let sz = rect.width().min(rect.height());
+    let dark = Color32::from_rgb(0x07, 0x0a, 0x0d);
+    if primary {
+        let col = if hovered {
+            Color32::from_rgb(0x2a, 0xd8, 0x6b)
+        } else {
+            ACCENT
+        };
+        p.circle_filled(c, sz * 0.5, col);
+        if matches!(icon, Icon::Pause) {
+            let bw = sz * 0.10;
+            let bh = sz * 0.34;
+            for dx in [-bw * 1.1, bw * 1.1] {
+                p.rect_filled(
+                    Rect::from_center_size(
+                        egui::pos2(c.x + dx, c.y),
+                        Vec2::new(bw, bh),
+                    ),
+                    CornerRadius::same(2),
+                    dark,
+                );
+            }
+        } else {
+            let r = sz * 0.20;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - r * 0.55, c.y - r),
+                    egui::pos2(c.x - r * 0.55, c.y + r),
+                    egui::pos2(c.x + r, c.y),
+                ],
+                dark,
+                Stroke::NONE,
+            ));
+        }
+        return;
+    }
+    paint_glass_circle(p, rect, hovered);
+    let col = if hovered {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0xdf, 0xe5, 0xec)
+    };
+    match icon {
+        Icon::Next | Icon::Prev => {
+            let r = sz * 0.17;
+            let dir = if matches!(icon, Icon::Next) { -1.0 } else { 1.0 };
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x + r * 1.1 * dir, c.y - r),
+                    egui::pos2(c.x + r * 1.1 * dir, c.y + r),
+                    egui::pos2(c.x - r * 0.5 * dir, c.y),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+            p.rect_filled(
+                Rect::from_min_size(
+                    egui::pos2(
+                        if dir > 0.0 {
+                            c.x + r * 1.15
+                        } else {
+                            c.x - r * 1.45
+                        },
+                        c.y - r,
+                    ),
+                    Vec2::new(sz * 0.07, r * 2.0),
+                ),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+        Icon::Shuffle => {
+            let r = sz * 0.19;
+            let w = Stroke::new(1.7_f32, col);
+            p.line_segment(
+                [
+                    egui::pos2(c.x - r, c.y - r * 0.75),
+                    egui::pos2(c.x + r, c.y + r * 0.75),
+                ],
+                w,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(c.x - r, c.y + r * 0.75),
+                    egui::pos2(c.x + r, c.y - r * 0.75),
+                ],
+                w,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Кнопка-иконка в «стеклянном» круге для экранов-витрин.
+fn glass_icon_btn(ui: &mut egui::Ui, size: f32, icon: Icon, primary: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    paint_transport_btn(ui.painter(), rect, icon, resp.hovered(), primary);
+    resp
+}
+
+/// Круглая кнопка с глифом (сердце) в потоке egui.
+fn glass_glyph_btn(ui: &mut egui::Ui, size: f32, glyph: &str, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    paint_round_glyph(ui.painter(), rect, glyph, active, resp.hovered());
+    resp
+}
+
+/// Заглушка для экранов-витрин, когда ничего не играет.
+fn immersive_empty(ui: &mut egui::Ui, hint: &str) {
+    ui.add_space(84.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            RichText::new("♫")
+                .size(56.0)
+                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Ничего не играет").size(22.0).strong().color(TXT));
+        ui.add_space(4.0);
+        ui.label(RichText::new(hint).size(13.0).color(MUT));
+    });
+}
+
+/// Виниловая пластинка-«картинка»: круглая обложка, вращающаяся на `angle`,
+/// чёрный обод, бороздки, блик и шпиндель в центре.
+fn paint_vinyl(
+    p: &egui::Painter,
+    rect: Rect,
+    tex: Option<egui::TextureId>,
+    angle: f32,
+    letter: &str,
+) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5 - 2.0;
+    if r <= 4.0 {
+        return;
+    }
+    // тень под диском
+    p.circle_filled(
+        egui::pos2(c.x, c.y + r * 0.05),
+        r * 1.04,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+    );
+    // внешний чёрный обод
+    p.circle_filled(c, r, Color32::from_rgb(0x0a, 0x0b, 0x0d));
+    let rr = r * 0.965;
+    // сама обложка: круглый веер с повёрнутыми UV-координатами
+    match tex {
+        Some(tex_id) => {
+            let seg = 96usize;
+            let mut mesh = egui::Mesh::default();
+            mesh.texture_id = tex_id;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: c,
+                uv: egui::pos2(0.5, 0.5),
+                color: Color32::WHITE,
+            });
+            let (sa, ca) = angle.sin_cos();
+            for i in 0..=seg {
+                let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+                let (s, co) = a.sin_cos();
+                let pos = egui::pos2(c.x + co * rr, c.y + s * rr);
+                // UV поворачиваем в обратную сторону — картинка крутится по часовой.
+                let ux = 0.5 + 0.5 * (co * ca + s * sa);
+                let uy = 0.5 + 0.5 * (s * ca - co * sa);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos,
+                    uv: egui::pos2(ux, uy),
+                    color: Color32::WHITE,
+                });
+            }
+            for i in 0..seg as u32 {
+                mesh.add_triangle(0, i + 1, i + 2);
+            }
+            p.add(egui::Shape::mesh(mesh));
+        }
+        None => {
+            p.circle_filled(c, rr, Color32::from_rgb(0x15, 0x1b, 0x18));
+            p.text(
+                c,
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::proportional(r * 0.9),
+                Color32::from_rgb(0x2c, 0x3a, 0x32),
+            );
+        }
+    }
+    // бороздки: тонкие тёмные кольца и одно светлое
+    for (k, a) in [(0.99_f32, 60_u8), (0.95, 44), (0.90, 32), (0.85, 26), (0.80, 22)] {
+        p.circle_stroke(
+            c,
+            rr * k,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, a)),
+        );
+    }
+    p.circle_stroke(
+        c,
+        rr * 0.92,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+    );
+    // блик: полупрозрачный сектор сверху-слева
+    let mut pts = Vec::with_capacity(22);
+    pts.push(c);
+    for i in 0..=20 {
+        let a = (-168.0 + 68.0 * i as f32 / 20.0).to_radians();
+        pts.push(egui::pos2(c.x + a.cos() * rr, c.y + a.sin() * rr));
+    }
+    p.add(egui::Shape::convex_polygon(
+        pts,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        Stroke::NONE,
+    ));
+    // тонкий светлый обод по краю картинки и по внешнему кольцу
+    p.circle_stroke(
+        c,
+        rr,
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+    );
+    p.circle_stroke(
+        c,
+        r,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+    );
+    // шпиндель
+    p.circle_filled(c, r * 0.055, Color32::from_rgb(0x0a, 0x0b, 0x0d));
+    p.circle_stroke(
+        c,
+        r * 0.055,
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 76)),
+    );
+    p.circle_filled(c, r * 0.018, Color32::from_rgb(0x9a, 0xa6, 0xb2));
+}
+
+/// Тонарм проигрывателя: шарнир справа сверху, трубка и игла на пластинке.
+/// По мере воспроизведения игла плавно идёт от края к центру.
+fn paint_tonearm(p: &egui::Painter, disc_rect: Rect, progress: f32, playing: bool) {
+    let c = disc_rect.center();
+    let r = disc_rect.width().min(disc_rect.height()) * 0.5 - 2.0;
+    if r <= 40.0 {
+        return;
+    }
+    let pivot = egui::pos2(disc_rect.right() - r * 0.08, disc_rect.top() + r * 0.02);
+    let t = if playing {
+        0.36 + 0.18 * progress.clamp(0.0, 1.0)
+    } else {
+        0.27
+    };
+    let target = egui::pos2(
+        pivot.x + (c.x - pivot.x) * t,
+        pivot.y + (c.y - pivot.y) * t,
+    );
+    let dir = (target - pivot).normalized();
+    let back = egui::pos2(pivot.x - dir.x * r * 0.085, pivot.y - dir.y * r * 0.085);
+    // тень под иглой на пластинке
+    p.circle_filled(
+        egui::pos2(target.x + 3.0, target.y + 4.0),
+        r * 0.055,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+    );
+    // противовес
+    p.circle_filled(back, r * 0.062, Color32::from_rgb(0x3a, 0x40, 0x48));
+    p.circle_stroke(
+        back,
+        r * 0.062,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 46)),
+    );
+    // трубка
+    p.line_segment(
+        [pivot, target],
+        Stroke::new(r * 0.034, Color32::from_rgb(0x2a, 0x2f, 0x36)),
+    );
+    p.line_segment(
+        [pivot, target],
+        Stroke::new(r * 0.014, Color32::from_rgb(0xb9, 0xc2, 0xcc)),
+    );
+    // головка с иглой
+    p.circle_filled(target, r * 0.048, Color32::from_rgb(0x14, 0x17, 0x1b));
+    p.circle_stroke(
+        target,
+        r * 0.048,
+        Stroke::new(1.5_f32, Color32::from_rgb(0xd7, 0xdd, 0xe4)),
+    );
+    p.circle_filled(target, r * 0.016, ACCENT);
+    // шарнир
+    p.circle_filled(pivot, r * 0.078, Color32::from_rgb(0x1b, 0x1f, 0x25));
+    p.circle_stroke(
+        pivot,
+        r * 0.078,
+        Stroke::new(1.5_f32, Color32::from_rgb(0x7c, 0x86, 0x92)),
+    );
+    p.circle_filled(pivot, r * 0.028, Color32::from_rgb(0xc9, 0xd1, 0xda));
+}
+
+/// Слегка наклонённая карточка-«полароид» с обложкой: тень, светлая рамка
+/// и повёрнутая картинка (через четырёхугольный mesh).
+fn paint_tilted_cover(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    angle: f32,
+    tex: Option<egui::TextureId>,
+    letter: &str,
+) {
+    let (sa, ca) = angle.sin_cos();
+    let h = size * 0.5;
+    let corner = |c: egui::Pos2, dx: f32, dy: f32| {
+        egui::pos2(c.x + dx * ca - dy * sa, c.y + dx * sa + dy * ca)
+    };
+    // тень
+    let sc = egui::pos2(center.x + 10.0, center.y + 18.0);
+    let hs = h + 8.0;
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            corner(sc, -hs, -hs),
+            corner(sc, hs, -hs),
+            corner(sc, hs, hs + 10.0),
+            corner(sc, -hs, hs + 10.0),
+        ],
+        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+        Stroke::NONE,
+    ));
+    // светлая рамка «полароида»: снизу поле шире
+    let fr = 7.0;
+    let bottom = 24.0;
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            corner(center, -h - fr, -h - fr),
+            corner(center, h + fr, -h - fr),
+            corner(center, h + fr, h + bottom),
+            corner(center, -h - fr, h + bottom),
+        ],
+        Color32::from_rgb(0xf1, 0xef, 0xea),
+        Stroke::NONE,
+    ));
+    // сама картинка
+    match tex {
+        Some(id) => {
+            let mut mesh = egui::Mesh::default();
+            mesh.texture_id = id;
+            for (dx, dy, u, v) in [
+                (-h, -h, 0.0, 0.0),
+                (h, -h, 1.0, 0.0),
+                (h, h, 1.0, 1.0),
+                (-h, h, 0.0, 1.0),
+            ] {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: corner(center, dx, dy),
+                    uv: egui::pos2(u, v),
+                    color: Color32::WHITE,
+                });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(egui::Shape::mesh(mesh));
+        }
+        None => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    corner(center, -h, -h),
+                    corner(center, h, -h),
+                    corner(center, h, h),
+                    corner(center, -h, h),
+                ],
+                Color32::from_rgb(0x1a, 0x21, 0x1c),
+                Stroke::NONE,
+            ));
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::proportional(size * 0.5),
+                MUT,
+            );
+        }
     }
 }
 
