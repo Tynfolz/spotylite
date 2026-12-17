@@ -37,8 +37,17 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.8",
+        "0.1.9",
         "сейчас",
+        &[
+            "Текст песни на «Виниле» больше не в рамке и без отдельной карточки — идёт единым блоком с остальным содержимым экрана, а «Обновить» стал простой текстовой ссылкой.",
+            "В настройках появился ползунок «Размер элементов управления в «Виниле»» (от 0,7× до 1,5×): он меняет размер перемотки, кнопок транспорта, ряда кнопок нижней панели и громкости.",
+            "В настройках можно выбрать, с какой стороны показывать диск в режиме «Большой диск» — справа или слева; управление и текст при этом остаются в соседней колонке.",
+        ],
+    ),
+    (
+        "0.1.8",
+        "ранее",
         &[
             "Режим «Большой диск» на «Виниле»: диск всегда справа, а слева — перемотка, управление, кнопки нижней панели и текст трека с текстом песни под ними.",
             "При растягивании окна на большой экран диск, кнопки, шрифты и ползунки масштабируются пропорционально вместе с окном.",
@@ -191,6 +200,32 @@ impl ClockPos {
     }
 }
 
+/// С какой стороны показывать диск в режиме «Большой диск».
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum DiscSide {
+    Right,
+    Left,
+}
+
+impl Default for DiscSide {
+    fn default() -> Self {
+        DiscSide::Right
+    }
+}
+
+impl DiscSide {
+    fn label(self) -> &'static str {
+        match self {
+            DiscSide::Right => "Справа",
+            DiscSide::Left => "Слева",
+        }
+    }
+
+    fn all() -> [DiscSide; 2] {
+        [DiscSide::Right, DiscSide::Left]
+    }
+}
+
 /// Настройки приложения — хранятся в `%APPDATA%\MoyPleer\settings.json`.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -233,6 +268,10 @@ struct Settings {
     /// Режим «Винила» с огромным диском: диск занимает пол-экрана и больше,
     /// управление под ним, а текст трека идёт следом снизу.
     vinyl_big: bool,
+    /// С какой стороны диск в режиме «Большой диск».
+    vinyl_disc_side: DiscSide,
+    /// Размер элементов управления на экране «Винил»: множитель к базовому.
+    vinyl_controls_scale: f32,
 }
 
 impl Default for Settings {
@@ -257,6 +296,8 @@ impl Default for Settings {
             auto_hide_bar: true,
             auto_hide_pages: true,
             vinyl_big: false,
+            vinyl_disc_side: DiscSide::Right,
+            vinyl_controls_scale: 1.0,
         }
     }
 }
@@ -5056,8 +5097,9 @@ impl App {
                         if ui
                             .add(b)
                             .on_hover_text(
-                                "Режим крупного винила: большой диск справа, а слева — \
-                                 управление и текст трека с текстом песни под ним",
+                                "Режим крупного винила: большой диск сбоку (сторона \
+                                 выбирается в настройках), а рядом — управление и \
+                                 текст трека с текстом песни под ним",
                             )
                             .clicked()
                         {
@@ -5148,7 +5190,7 @@ impl App {
     }
 
     fn hero_progress_scaled(&mut self, ui: &mut egui::Ui, k: f32) {
-        let w = ui.available_width().clamp(160.0 * k, 560.0 * k);
+        let w = ui.available_width().clamp(160.0 * k, 760.0 * k);
         let h_line = 4.0 * k;
         let (rect, resp) = ui
             .allocate_exact_size(Vec2::new(w, 18.0 * k), Sense::click_and_drag());
@@ -5220,6 +5262,22 @@ impl App {
             0.0
         };
         paint_tonearm(p, disc_rect, prog, playing);
+    }
+
+    /// Большой диск в режиме «Большой диск»: квадрат-подложка и сам винил.
+    fn vinyl_big_disc(
+        &self,
+        ui: &mut egui::Ui,
+        art_box: f32,
+        disc_sz: f32,
+        tex: Option<egui::TextureId>,
+        angle: f32,
+        letter: &str,
+        playing: bool,
+    ) {
+        let (area, _) = ui.allocate_exact_size(Vec2::splat(art_box), Sense::hover());
+        let disc_rect = Rect::from_center_size(area.center(), Vec2::splat(disc_sz));
+        self.paint_disc(ui, disc_rect, tex, angle, letter, playing);
     }
 
     /// Текстовая часть «Винила»: статус, название, исполнители, альбом, мета.
@@ -5346,51 +5404,42 @@ impl App {
         }
     }
 
-    /// Текст песни в полупрозрачной «стеклянной» карточке.
+    /// Текст песни на «Виниле» — без рамки и карточки, единым блоком
+    /// с остальным содержимым экрана.
     fn vinyl_lyrics_card(&mut self, ui: &mut egui::Ui, k: f32) {
-        egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(10, 12, 16, 150))
-            .corner_radius((18.0 * k) as u8)
-            .stroke(Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            ))
-            .inner_margin(egui::Margin::symmetric(
-                (18.0 * k) as i8,
-                (12.0 * k) as i8,
-            ))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Текст песни")
-                            .size(16.0 * k)
-                            .strong()
-                            .color(TXT),
-                    );
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let btn = egui::Button::new(
-                                RichText::new("Обновить").size(11.0 * k),
-                            )
-                            .small();
-                            if ui
-                                .add(btn)
-                                .on_hover_text("Найти текст заново")
-                                .clicked()
-                            {
-                                self.refresh_lyrics();
-                            }
-                        },
-                    );
-                });
-                ui.add_space(4.0 * k);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 196.0 * k),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| self.lyrics_body(ui, BG, "np_lyrics", k),
-                );
-            });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("ТЕКСТ ПЕСНИ")
+                    .size(11.0 * k)
+                    .strong()
+                    .color(MUT),
+            );
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let btn = egui::Button::new(
+                        RichText::new("Обновить")
+                            .size(11.0 * k)
+                            .color(Color32::from_rgb(0xb9, 0xc4, 0xd2)),
+                    )
+                    .frame(false);
+                    if ui
+                        .add(btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Найти текст заново")
+                        .clicked()
+                    {
+                        self.refresh_lyrics();
+                    }
+                },
+            );
+        });
+        ui.add_space(6.0 * k);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 196.0 * k),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| self.lyrics_body(ui, Color32::TRANSPARENT, "np_lyrics", k),
+        );
     }
 
     /// Сведения о треке рядом с винилом: название, исполнители, альбом,
@@ -5416,14 +5465,15 @@ impl App {
             title_size,
             1.0,
         );
+        let vc = self.settings.vinyl_controls_scale.clamp(0.5, 2.0);
         ui.add_space(14.0);
-        self.hero_progress(ui);
+        self.hero_progress_scaled(ui, vc);
         ui.add_space(12.0);
-        self.vinyl_transport(ui, t, liked, false, 1.0);
+        self.vinyl_transport(ui, t, liked, false, vc);
         if self.settings.auto_hide_bar {
             // Нижняя панель на витринах скрыта — её кнопки переехали сюда.
             ui.add_space(10.0);
-            self.stage_extra_controls(ui, false);
+            self.stage_extra_controls_scaled(ui, false, vc);
         }
     }
 
@@ -5459,19 +5509,24 @@ impl App {
         let avail_h = ui.available_height();
         let big = self.settings.vinyl_big;
         let wide = avail_w >= 640.0;
+        let disc_left = self.settings.vinyl_disc_side == DiscSide::Left;
+        let vc = self.settings.vinyl_controls_scale.clamp(0.5, 2.0);
         // В крупном режиме всё масштабируется вместе с окном: на большом
-        // экране и диск, и кнопки, и текст растут пропорционально.
+        // экране и диск, и кнопки, и текст растут пропорционально. Размер
+        // элементов управления дополнительно регулируется в настройках.
         let k = if big {
             (avail_w / 1028.0).min(avail_h / 620.0).clamp(0.75, 1.7)
         } else {
             1.0
         };
+        let kc = k * vc;
         let disc_sz = if big {
-            // Справа — диск, слева — управление и текст (не уже ~420·k).
+            // С одной стороны — диск, с другой — управление и текст
+            // (колонка не уже ~430 px в масштабе элементов управления).
             let by_height = avail_h * 0.88;
             let by_width = avail_w * 0.62;
-            let by_controls = avail_w - 466.0 * k;
-            by_height.min(by_width).min(by_controls).max(220.0)
+            let by_controls = avail_w - 430.0 * kc - 24.0 * k - 18.0 * k - 8.0;
+            by_height.min(by_width).min(by_controls).max(200.0)
         } else if wide {
             (avail_w * 0.34).clamp(250.0, 330.0)
         } else {
@@ -5494,18 +5549,23 @@ impl App {
                     ui.add_space(4.0 * k);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
-                        // Слева: блоки управления, а под ними текст трека
-                        // и текст песни.
+                        if disc_left {
+                            self.vinyl_big_disc(
+                                ui, art_box, disc_sz, tex_id, angle, &letter, playing,
+                            );
+                        }
+                        // С другой стороны от диска: блоки управления,
+                        // а под ними текст трека и текст песни.
                         ui.allocate_ui_with_layout(
                             Vec2::new(col_w, 8.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                self.hero_progress_scaled(ui, k);
+                                self.hero_progress_scaled(ui, kc);
                                 ui.add_space(10.0 * k);
-                                self.vinyl_transport(ui, &t, liked, true, k);
+                                self.vinyl_transport(ui, &t, liked, true, kc);
                                 if self.settings.auto_hide_bar {
                                     ui.add_space(8.0 * k);
-                                    self.stage_extra_controls_scaled(ui, true, k);
+                                    self.stage_extra_controls_scaled(ui, true, kc);
                                 }
                                 ui.add_space(16.0 * k);
                                 self.vinyl_text_info(
@@ -5522,16 +5582,11 @@ impl App {
                                 self.vinyl_lyrics_card(ui, k);
                             },
                         );
-                        // Справа: большой диск.
-                        let (area, _) =
-                            ui.allocate_exact_size(Vec2::splat(art_box), Sense::hover());
-                        let disc_rect = Rect::from_center_size(
-                            area.center(),
-                            Vec2::splat(disc_sz),
-                        );
-                        self.paint_disc(
-                            ui, disc_rect, tex_id, angle, &letter, playing,
-                        );
+                        if !disc_left {
+                            self.vinyl_big_disc(
+                                ui, art_box, disc_sz, tex_id, angle, &letter, playing,
+                            );
+                        }
                     });
                     ui.add_space(10.0 * k);
                     return;
@@ -6466,6 +6521,50 @@ impl App {
                     .size(11.5)
                     .color(MUT),
                 );
+                ui.add_space(6.0);
+                changed |= ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width = 230.0;
+                        ui.add(
+                            egui::Slider::new(&mut s.vinyl_controls_scale, 0.7..=1.5)
+                                .fixed_decimals(2)
+                                .text("Размер элементов управления в «Виниле»")
+                                .suffix("×"),
+                        )
+                        .on_hover_text(
+                            "Масштабирует перемотку, кнопки транспорта, ряд кнопок \
+                             нижней панели и громкость на экране «Винил». В режиме \
+                             «Большой диск» размер ещё и подстраивается под окно.",
+                        )
+                        .changed()
+                    })
+                    .inner;
+                ui.label(
+                    RichText::new(format!(
+                        "Сейчас: {:.2}× — масштаб перемотки, кнопок и громкости на «Виниле»",
+                        s.vinyl_controls_scale
+                    ))
+                    .size(11.5)
+                    .color(MUT),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Диск в режиме «Большой диск»:")
+                            .size(12.5)
+                            .color(TXT),
+                    );
+                    ui.add_space(2.0);
+                    for side in DiscSide::all() {
+                        changed |= ui
+                            .radio_value(&mut s.vinyl_disc_side, side, side.label())
+                            .on_hover_text(
+                                "С какой стороны показывать большой диск: управление \
+                                 и текст всегда остаются в соседней колонке.",
+                            )
+                            .changed();
+                    }
+                });
                 ui.add_space(4.0);
                 changed |= ui
                     .checkbox(
@@ -7504,6 +7603,12 @@ impl App {
         let mut sa = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(salt);
+        if salt == "np_lyrics" {
+            // На «Виниле» текст идёт без рамки — ползунок прокрутки тоже не нужен.
+            sa = sa.scroll_bar_visibility(
+                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+            );
+        }
         if !self.lyr_free {
             sa = sa.vertical_scroll_offset(self.lyr_scroll);
         }
