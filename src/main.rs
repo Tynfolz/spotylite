@@ -37,8 +37,17 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.7",
+        "0.1.8",
         "сейчас",
+        &[
+            "Режим «Большой диск» на «Виниле»: диск всегда справа, а слева — перемотка, управление, кнопки нижней панели и текст трека с текстом песни под ними.",
+            "При растягивании окна на большой экран диск, кнопки, шрифты и ползунки масштабируются пропорционально вместе с окном.",
+            "В настройках теперь две отдельные галочки: скрывать нижнюю панель на «Виниле», «Постере» и «Волнах» — и автоскрытие нижней панели в остальных разделах. Каждую можно включить или выключить отдельно.",
+        ],
+    ),
+    (
+        "0.1.7",
+        "ранее",
         &[
             "Скорость вращения винила настраивается в настройках: от 0,25× до 3× (1× — как пластинка на 33⅓ об/мин).",
             "Автоскрытие нижней панели: на экранах «Винил», «Постер» и «Волны» панель убрана совсем, а все её кнопки — перемешивание, DJ, очередь, текст, мини-плеер, устройство и громкость — переехали на сам экран.",
@@ -219,6 +228,8 @@ struct Settings {
     spin_speed: f32,
     /// Автоскрытие нижней панели: на витринах все её кнопки переезжают на экран.
     auto_hide_bar: bool,
+    /// Автоскрытие нижней панели в остальных разделах (не на витринах).
+    auto_hide_pages: bool,
     /// Режим «Винила» с огромным диском: диск занимает пол-экрана и больше,
     /// управление под ним, а текст трека идёт следом снизу.
     vinyl_big: bool,
@@ -244,6 +255,7 @@ impl Default for Settings {
             close_to_tray: true,
             spin_speed: 1.0,
             auto_hide_bar: true,
+            auto_hide_pages: true,
             vinyl_big: false,
         }
     }
@@ -2186,6 +2198,7 @@ impl App {
         // мыши и возвращается, как только курсор пошёл к нижнему краю.
         let stage = is_stage(&self.view);
         let auto_hide = self.settings.auto_hide_bar;
+        let auto_hide_pages = self.settings.auto_hide_pages;
         let active = ctx.input(|i| {
             i.pointer.delta() != Vec2::ZERO
                 || i.pointer.any_click()
@@ -2202,10 +2215,14 @@ impl App {
             .input(|i| i.pointer.hover_pos())
             .map(|p| p.y >= ctx.screen_rect().bottom() - 6.0)
             .unwrap_or(false);
-        let bar_target = if !auto_hide {
+        let bar_target = if stage {
+            if auto_hide {
+                0.0
+            } else {
+                110.0
+            }
+        } else if !auto_hide || !auto_hide_pages {
             110.0
-        } else if stage {
-            0.0
         } else if self.last_activity.elapsed() < Duration::from_secs(3)
             || near_bottom
             || self.dev_open
@@ -5039,8 +5056,8 @@ impl App {
                         if ui
                             .add(b)
                             .on_hover_text(
-                                "Режим крупного винила: диск во весь экран, управление под ним, \
-                                 а текст трека идёт следом снизу",
+                                "Режим крупного винила: большой диск справа, а слева — \
+                                 управление и текст трека с текстом песни под ним",
                             )
                             .clicked()
                         {
@@ -5127,44 +5144,58 @@ impl App {
     /// Аккуратная полоса перемотки для «витрины»: тонкая линия, зелёная
     /// сыгранная часть, круглый бегунок и время по краям.
     fn hero_progress(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width().clamp(160.0, 560.0);
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click_and_drag());
+        self.hero_progress_scaled(ui, 1.0);
+    }
+
+    fn hero_progress_scaled(&mut self, ui: &mut egui::Ui, k: f32) {
+        let w = ui.available_width().clamp(160.0 * k, 560.0 * k);
+        let h_line = 4.0 * k;
+        let (rect, resp) = ui
+            .allocate_exact_size(Vec2::new(w, 18.0 * k), Sense::click_and_drag());
         self.seek_from_pointer(&resp, rect);
         let dur = self.dur.max(1);
         let played = if self.seeking { self.pos } else { self.shown_pos() };
         let frac = (played as f32 / dur as f32).clamp(0.0, 1.0);
         let p = ui.painter();
-        let line = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
+        let line = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), h_line));
+        let rad = (2.0 * k).max(1.0) as u8;
         p.rect_filled(
             line,
-            CornerRadius::same(2),
+            CornerRadius::same(rad),
             Color32::from_rgba_unmultiplied(255, 255, 255, 46),
         );
         if frac > 0.0 {
-            let fill_w = (line.width() * frac).max(4.0);
-            let fill = Rect::from_min_size(line.min, Vec2::new(fill_w, 4.0));
-            p.rect_filled(fill, CornerRadius::same(2), ACCENT);
+            let fill_w = (line.width() * frac).max(4.0 * k);
+            let fill = Rect::from_min_size(line.min, Vec2::new(fill_w, h_line));
+            p.rect_filled(fill, CornerRadius::same(rad), ACCENT);
         }
         let kx = line.left() + line.width() * frac;
         let kr = if resp.hovered() || self.seeking {
-            6.5
+            6.5 * k
         } else {
-            4.5
+            4.5 * k
         };
         p.circle_filled(egui::pos2(kx, rect.center().y), kr, TXT);
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        ui.add_space(2.0);
+        ui.add_space(2.0 * k);
         ui.allocate_ui_with_layout(
-            Vec2::new(w, 16.0),
+            Vec2::new(w, 16.0 * k),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(RichText::new(fmt_time(played)).size(11.5).color(MUT));
+                ui.label(
+                    RichText::new(fmt_time(played))
+                        .size(11.5 * k)
+                        .color(MUT),
+                );
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        ui.label(RichText::new(fmt_time(dur)).size(11.5).color(MUT));
+                        ui.label(
+                            RichText::new(fmt_time(dur))
+                                .size(11.5 * k)
+                                .color(MUT),
+                        );
                     },
                 );
             },
@@ -5201,6 +5232,7 @@ impl App {
         artist_click: &mut Option<(String, String)>,
         album_click: &mut bool,
         title_size: f32,
+        k: f32,
     ) {
         let (status, status_col) = if playing {
             ("●  СЕЙЧАС ИГРАЕТ", ACCENT)
@@ -5209,29 +5241,29 @@ impl App {
         };
         ui.label(
             RichText::new(status)
-                .size(11.0)
+                .size(11.0 * k)
                 .strong()
                 .color(status_col),
         );
-        ui.add_space(4.0);
+        ui.add_space(4.0 * k);
         ui.add(
             egui::Label::new(
                 RichText::new(&t.name).size(title_size).strong().color(TXT),
             )
             .wrap(),
         );
-        ui.add_space(8.0);
+        ui.add_space(8.0 * k);
         let soft = Color32::from_rgb(0xd4, 0xdb, 0xe3);
         if artists.is_empty() {
             if !t.artists.is_empty() {
-                ui.label(RichText::new(&t.artists).size(16.0).color(soft));
+                ui.label(RichText::new(&t.artists).size(16.0 * k).color(soft));
             }
-        } else if let Some(c) = self.artist_links(ui, artists, 16.0, soft) {
+        } else if let Some(c) = self.artist_links(ui, artists, 16.0 * k, soft) {
             *artist_click = Some(c);
         }
         if !t.album.is_empty() {
-            ui.add_space(6.0);
-            if self.album_link(ui, t, 13.5, Color32::from_rgb(0xc2, 0xca, 0xd4)) {
+            ui.add_space(6.0 * k);
+            if self.album_link(ui, t, 13.5 * k, Color32::from_rgb(0xc2, 0xca, 0xd4)) {
                 *album_click = true;
             }
         }
@@ -5243,9 +5275,9 @@ impl App {
             meta.push(fmt_time(t.duration_ms));
         }
         if !meta.is_empty() {
-            ui.add_space(3.0);
+            ui.add_space(3.0 * k);
             ui.label(
-                RichText::new(meta.join("  ·  ")).size(12.5).color(MUT),
+                RichText::new(meta.join("  ·  ")).size(12.5 * k).color(MUT),
             );
         }
     }
@@ -5256,9 +5288,10 @@ impl App {
         ui: &mut egui::Ui,
         t: &api::Track,
         liked: bool,
+        k: f32,
     ) {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let lb = glass_glyph_btn(ui, 40.0, if liked { "♥" } else { "♡" }, liked);
+        ui.spacing_mut().item_spacing.x = 10.0 * k;
+        let lb = glass_glyph_btn(ui, 40.0 * k, if liked { "♥" } else { "♡" }, liked);
         if lb
             .on_hover_text(if liked {
                 "Убрать из любимых"
@@ -5269,13 +5302,13 @@ impl App {
         {
             self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
         }
-        let prev = glass_icon_btn(ui, 40.0, Icon::Prev, false);
+        let prev = glass_icon_btn(ui, 40.0 * k, Icon::Prev, false);
         if prev.on_hover_text("Предыдущий трек").clicked() {
             self.skip_track(false);
         }
         let play = glass_icon_btn(
             ui,
-            56.0,
+            56.0 * k,
             if self.playing { Icon::Pause } else { Icon::Play },
             true,
         );
@@ -5285,7 +5318,7 @@ impl App {
         {
             self.media_toggle_play();
         }
-        let next = glass_icon_btn(ui, 40.0, Icon::Next, false);
+        let next = glass_icon_btn(ui, 40.0 * k, Icon::Next, false);
         if next.on_hover_text("Следующий трек").clicked() {
             self.skip_track(true);
         }
@@ -5297,44 +5330,52 @@ impl App {
         t: &api::Track,
         liked: bool,
         centered: bool,
+        k: f32,
     ) {
         if centered {
             // 40 + 10 + 40 + 10 + 56 + 10 + 40 = 206 px.
             ui.vertical_centered(|ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(206.0, 56.0),
+                    Vec2::new(206.0 * k, 56.0 * k),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| self.vinyl_transport_row(ui, t, liked),
+                    |ui| self.vinyl_transport_row(ui, t, liked, k),
                 );
             });
         } else {
-            ui.horizontal(|ui| self.vinyl_transport_row(ui, t, liked));
+            ui.horizontal(|ui| self.vinyl_transport_row(ui, t, liked, k));
         }
     }
 
     /// Текст песни в полупрозрачной «стеклянной» карточке.
-    fn vinyl_lyrics_card(&mut self, ui: &mut egui::Ui) {
+    fn vinyl_lyrics_card(&mut self, ui: &mut egui::Ui, k: f32) {
         egui::Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(10, 12, 16, 150))
-            .corner_radius(18)
+            .corner_radius((18.0 * k) as u8)
             .stroke(Stroke::new(
                 1.0_f32,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 16),
             ))
-            .inner_margin(egui::Margin::symmetric(18, 12))
+            .inner_margin(egui::Margin::symmetric(
+                (18.0 * k) as i8,
+                (12.0 * k) as i8,
+            ))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Текст песни")
-                            .size(16.0)
+                            .size(16.0 * k)
                             .strong()
                             .color(TXT),
                     );
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Обновить").size(11.0 * k),
+                            )
+                            .small();
                             if ui
-                                .small_button("Обновить")
+                                .add(btn)
                                 .on_hover_text("Найти текст заново")
                                 .clicked()
                             {
@@ -5343,11 +5384,11 @@ impl App {
                         },
                     );
                 });
-                ui.add_space(4.0);
+                ui.add_space(4.0 * k);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 196.0),
+                    Vec2::new(ui.available_width(), 196.0 * k),
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| self.lyrics_body(ui, BG, "np_lyrics"),
+                    |ui| self.lyrics_body(ui, BG, "np_lyrics", k),
                 );
             });
     }
@@ -5373,11 +5414,12 @@ impl App {
             artist_click,
             album_click,
             title_size,
+            1.0,
         );
         ui.add_space(14.0);
         self.hero_progress(ui);
         ui.add_space(12.0);
-        self.vinyl_transport(ui, t, liked, false);
+        self.vinyl_transport(ui, t, liked, false, 1.0);
         if self.settings.auto_hide_bar {
             // Нижняя панель на витринах скрыта — её кнопки переехали сюда.
             ui.add_space(10.0);
@@ -5417,57 +5459,55 @@ impl App {
         let avail_h = ui.available_height();
         let big = self.settings.vinyl_big;
         let wide = avail_w >= 640.0;
+        // В крупном режиме всё масштабируется вместе с окном: на большом
+        // экране и диск, и кнопки, и текст растут пропорционально.
+        let k = if big {
+            (avail_w / 1028.0).min(avail_h / 620.0).clamp(0.75, 1.7)
+        } else {
+            1.0
+        };
         let disc_sz = if big {
-            // Крупный режим: диск занимает больше половины экрана.
-            (avail_w.max(avail_h) * 0.56).clamp(300.0, 660.0)
+            // Справа — диск, слева — управление и текст (не уже ~420·k).
+            let by_height = avail_h * 0.88;
+            let by_width = avail_w * 0.62;
+            let by_controls = avail_w - 466.0 * k;
+            by_height.min(by_width).min(by_controls).max(220.0)
         } else if wide {
             (avail_w * 0.34).clamp(250.0, 330.0)
         } else {
             (avail_w * 0.62).clamp(190.0, 280.0)
         };
-        let art_box = if big { disc_sz + 24.0 } else { disc_sz + 56.0 };
+        let art_box = if big { disc_sz + 24.0 * k } else { disc_sz + 56.0 };
+        let gap = 18.0 * k;
         // Ширина колонки управления и текста в режиме большого диска.
-        let col_w = (avail_w - 16.0).clamp(280.0, 560.0);
+        let col_w = if big {
+            (avail_w - art_box - gap).max(260.0)
+        } else {
+            (avail_w - 16.0).clamp(280.0, 560.0)
+        };
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("now_vinyl")
             .show(ui, |ui| {
                 if big {
-                    ui.add_space(4.0);
-                    ui.vertical_centered(|ui| {
-                        let (area, _) =
-                            ui.allocate_exact_size(Vec2::splat(art_box), Sense::hover());
-                        let disc_rect =
-                            Rect::from_center_size(area.center(), Vec2::splat(disc_sz));
-                        self.paint_disc(
-                            ui, disc_rect, tex_id, angle, &letter, playing,
-                        );
-                    });
-                    ui.add_space(10.0);
-                    // Блоки управления — сразу под диском.
-                    ui.vertical_centered(|ui| {
+                    ui.add_space(4.0 * k);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+                        // Слева: блоки управления, а под ними текст трека
+                        // и текст песни.
                         ui.allocate_ui_with_layout(
                             Vec2::new(col_w, 8.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
-                                self.hero_progress(ui);
-                                ui.add_space(10.0);
-                                self.vinyl_transport(ui, &t, liked, true);
+                                self.hero_progress_scaled(ui, k);
+                                ui.add_space(10.0 * k);
+                                self.vinyl_transport(ui, &t, liked, true, k);
                                 if self.settings.auto_hide_bar {
-                                    ui.add_space(8.0);
-                                    self.stage_extra_controls(ui, true);
+                                    ui.add_space(8.0 * k);
+                                    self.stage_extra_controls_scaled(ui, true, k);
                                 }
-                            },
-                        );
-                    });
-                    ui.add_space(14.0);
-                    // А текст трека плывёт снизу от блоков управления.
-                    ui.vertical_centered(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(col_w, 8.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
+                                ui.add_space(16.0 * k);
                                 self.vinyl_text_info(
                                     ui,
                                     &t,
@@ -5475,20 +5515,25 @@ impl App {
                                     playing,
                                     &mut artist_click,
                                     &mut album_click,
-                                    30.0,
+                                    30.0 * k,
+                                    k,
                                 );
+                                ui.add_space(14.0 * k);
+                                self.vinyl_lyrics_card(ui, k);
                             },
                         );
-                    });
-                    ui.add_space(14.0);
-                    ui.vertical_centered(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(col_w, 8.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| self.vinyl_lyrics_card(ui),
+                        // Справа: большой диск.
+                        let (area, _) =
+                            ui.allocate_exact_size(Vec2::splat(art_box), Sense::hover());
+                        let disc_rect = Rect::from_center_size(
+                            area.center(),
+                            Vec2::splat(disc_sz),
+                        );
+                        self.paint_disc(
+                            ui, disc_rect, tex_id, angle, &letter, playing,
                         );
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(10.0 * k);
                     return;
                 }
                 ui.add_space(8.0);
@@ -5543,7 +5588,7 @@ impl App {
                     );
                 }
                 ui.add_space(14.0);
-                self.vinyl_lyrics_card(ui);
+                self.vinyl_lyrics_card(ui, 1.0);
                 ui.add_space(10.0);
             });
 
@@ -6423,11 +6468,13 @@ impl App {
                 );
                 ui.add_space(4.0);
                 changed |= ui
-                    .checkbox(&mut s.auto_hide_bar, "Автоскрытие нижней панели")
+                    .checkbox(
+                        &mut s.auto_hide_bar,
+                        "Скрывать панель на «Виниле», «Постере» и «Волнах»",
+                    )
                     .on_hover_text(
-                        "На экранах «Винил», «Постер» и «Волны» панель прячется, а все её кнопки \
-                         появляются на самом экране. В остальных разделах панель уезжает после \
-                         пары секунд без движения мыши и возвращается, когда курсор идёт к низу окна.",
+                        "На экранах «Винил», «Постер» и «Волны» нижняя панель убирается, \
+                         а все её кнопки переезжают на сам экран.",
                     )
                     .changed();
                 ui.label(
@@ -6438,6 +6485,18 @@ impl App {
                     .size(11.5)
                     .color(MUT),
                 );
+                ui.add_space(4.0);
+                changed |= ui
+                    .checkbox(
+                        &mut s.auto_hide_pages,
+                        "Автоскрытие нижней панели в остальных разделах",
+                    )
+                    .on_hover_text(
+                        "В главной, поиске, плейлистах и настройках панель плавно уезжает вниз \
+                         после пары секунд без движения мыши и возвращается, когда курсор идёт \
+                         к нижнему краю окна. Если выключить — панель остаётся на месте.",
+                    )
+                    .changed();
 
                 head(ui, "УСТРОЙСТВО ВЫВОДА");
                 if self.devices.is_empty() {
@@ -7390,15 +7449,15 @@ impl App {
             .unwrap_or_else(|| "Ничего не играет".to_string());
         ui.label(RichText::new(now_name).size(12.0).color(MUT));
         ui.add_space(8.0);
-        self.lyrics_body(ui, SIDEBAR, "lyrics_scroll");
+        self.lyrics_body(ui, SIDEBAR, "lyrics_scroll", 1.0);
     }
 
     /// Содержимое текста песни — общее для правой панели и экрана «Сейчас играет».
     /// `fade` — цвет фона для мягких шторок сверху и снизу.
-    fn lyrics_body(&mut self, ui: &mut egui::Ui, fade: Color32, salt: &str) {
+    fn lyrics_body(&mut self, ui: &mut egui::Ui, fade: Color32, salt: &str, z: f32) {
         if self.lyrics_loading && self.lyrics.is_none() {
             ui.vertical_centered(|ui| {
-                ui.add_space(20.0);
+                ui.add_space(20.0 * z);
                 ui.spinner();
             });
             return;
@@ -7406,7 +7465,7 @@ impl App {
         let Some(lyr) = self.lyrics.clone() else {
             ui.label(
                 RichText::new("Нажми «Обновить», чтобы найти текст этой песни.")
-                    .size(12.5)
+                    .size(12.5 * z)
                     .color(MUT),
             );
             return;
@@ -7414,7 +7473,7 @@ impl App {
         if lyr.lines.is_empty() {
             ui.label(
                 RichText::new("Текст не найден. Он есть не у всех песен — и не всегда в базе.")
-                    .size(12.5)
+                    .size(12.5 * z)
                     .color(MUT),
             );
             return;
@@ -7451,22 +7510,25 @@ impl App {
         let mut cur_center: Option<f32> = None;
         let mut view_center = 0.0;
         let out = sa.show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = 4.0 * z;
             view_center = ui.clip_rect().center().y;
             for (i, l) in lyr.lines.iter().enumerate() {
                 if l.text.trim().is_empty() {
-                    ui.add_space(10.0);
+                    ui.add_space(10.0 * z);
                     continue;
                 }
                 let on = cur == Some(i);
                 let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 20.0),
+                    Vec2::new(ui.available_width(), 20.0 * z),
                     Sense::hover(),
                 );
                 if on {
                     cur_center = Some(rect.center().y);
-                    ui.painter()
-                        .rect_filled(rect, 5, Color32::from_rgb(0x15, 0x22, 0x19));
+                    ui.painter().rect_filled(
+                        rect,
+                        (5.0 * z) as u8,
+                        Color32::from_rgb(0x15, 0x22, 0x19),
+                    );
                 }
                 // Дальние строки приглушены — взгляд держится за текущую.
                 let col = if on {
@@ -7484,10 +7546,10 @@ impl App {
                     TXT
                 };
                 ui.painter().with_clip_rect(rect).text(
-                    egui::pos2(rect.left() + 2.0, rect.center().y),
+                    egui::pos2(rect.left() + 2.0 * z, rect.center().y),
                     Align2::LEFT_CENTER,
                     &l.text,
-                    FontId::proportional(13.5),
+                    FontId::proportional(13.5 * z),
                     col,
                 );
             }
@@ -7537,7 +7599,7 @@ impl App {
             }
         }
         // Мягкие «шторки» сверху и снизу — строки не обрываются ножом.
-        let e = 24.0_f32.min(out.inner_rect.height() * 0.3);
+        let e = (24.0 * z).min(out.inner_rect.height() * 0.3);
         if e > 1.0 {
             let l = out.inner_rect.left();
             let r = out.inner_rect.right();
@@ -7742,6 +7804,15 @@ impl App {
     /// текст, мини-плеер, устройство и громкость. Показываются, когда нижняя
     /// панель автоскрыта на витринах.
     fn stage_extra_controls(&mut self, ui: &mut egui::Ui, centered: bool) {
+        self.stage_extra_controls_scaled(ui, centered, 1.0);
+    }
+
+    fn stage_extra_controls_scaled(
+        &mut self,
+        ui: &mut egui::Ui,
+        centered: bool,
+        k: f32,
+    ) {
         if centered {
             // Считаем ширину ряда заранее: 6 круглых кнопок, динамик,
             // ползунок и проценты. Если ряд помещается в одну строку,
@@ -7749,39 +7820,43 @@ impl App {
             let label_w = ui.fonts(|f| {
                 f.layout_no_wrap(
                     format!("{}%", self.volume),
-                    FontId::proportional(11.0),
+                    FontId::proportional(11.0 * k),
                     TXT,
                 )
                 .size()
                 .x
             });
-            let row_w = 6.0 * 34.0 + 5.0 * 6.0 + 10.0 + 34.0 + 6.0 + 104.0 + 6.0 + label_w;
+            let row_w =
+                (6.0 * 34.0 + 5.0 * 6.0 + 10.0 + 34.0 + 6.0 + 104.0 + 6.0) * k + label_w;
             if ui.available_width() >= row_w + 8.0 {
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(row_w, 34.0),
+                        Vec2::new(row_w, 34.0 * k),
                         egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| self.stage_extra_row(ui),
+                        |ui| self.stage_extra_row(ui, k),
                     );
                 });
             } else {
-                self.stage_extra_row(ui);
+                self.stage_extra_row(ui, k);
             }
         } else {
-            self.stage_extra_row(ui);
+            self.stage_extra_row(ui, k);
         }
     }
 
-    fn stage_extra_row(&mut self, ui: &mut egui::Ui) {
-        let sz = 34.0;
+    fn stage_extra_row(&mut self, ui: &mut egui::Ui, k: f32) {
+        let sz = 34.0 * k;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0 * k, 6.0 * k);
             // Перемешивание: выкл → обычное → умное.
             let sh = glass_icon_toggle(ui, sz, Icon::Shuffle, self.shuffle.is_on());
             if self.shuffle.is_smart() {
                 ui.painter().circle_filled(
-                    egui::pos2(sh.rect.right() - 5.0, sh.rect.top() + 6.0),
-                    2.8,
+                    egui::pos2(
+                        sh.rect.right() - 5.0 * k,
+                        sh.rect.top() + 6.0 * k,
+                    ),
+                    2.8 * k,
                     Color32::from_rgb(0x7d, 0xf0, 0xa8),
                 );
             }
@@ -7828,7 +7903,7 @@ impl App {
                 self.toggle_device_menu();
             }
             // Громкость: динамик-мьют, ползунок и проценты.
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = 10.0 * k;
             let level = volume_level(self.volume);
             let hint = if self.volume == 0 {
                 "Включить звук"
@@ -7841,14 +7916,14 @@ impl App {
             {
                 self.toggle_mute();
             }
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 6.0 * k;
             let mut vol = self.volume;
-            if glass_volume_slider(ui, &mut vol) {
+            if glass_volume_slider(ui, &mut vol, k) {
                 self.set_volume(vol);
             }
             ui.label(
                 RichText::new(format!("{}%", self.volume))
-                    .size(11.0)
+                    .size(11.0 * k)
                     .color(Color32::from_rgb(0xd4, 0xdb, 0xe3)),
             );
         });
@@ -8815,19 +8890,21 @@ fn glass_icon_toggle(
 }
 
 /// Ползунок громкости для «стеклянных» экранов-витрин.
-fn glass_volume_slider(ui: &mut egui::Ui, vol: &mut u8) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(104.0, 24.0), Sense::click_and_drag());
+fn glass_volume_slider(ui: &mut egui::Ui, vol: &mut u8, k: f32) -> bool {
+    let (rect, resp) = ui
+        .allocate_exact_size(Vec2::new(104.0 * k, 24.0 * k), Sense::click_and_drag());
     let hovered = resp.hovered() || resp.dragged();
     let p = ui.painter();
     let cy = rect.center().y;
+    let h_bar = 5.0 * k;
     let bar = Rect::from_min_max(
-        egui::pos2(rect.left(), cy - 2.5),
-        egui::pos2(rect.right(), cy + 2.5),
+        egui::pos2(rect.left(), cy - h_bar * 0.5),
+        egui::pos2(rect.right(), cy + h_bar * 0.5),
     );
+    let rad = (2.0 * k).max(1.0) as u8;
     p.rect_filled(
         bar,
-        CornerRadius::same(2),
+        CornerRadius::same(rad),
         Color32::from_rgba_unmultiplied(255, 255, 255, 46),
     );
     let frac = (*vol as f32 / 100.0).clamp(0.0, 1.0);
@@ -8835,13 +8912,13 @@ fn glass_volume_slider(ui: &mut egui::Ui, vol: &mut u8) -> bool {
     if frac > 0.0 {
         let filled = Rect::from_min_max(
             bar.min,
-            egui::pos2(hx.max(bar.left() + 2.0), bar.max.y),
+            egui::pos2(hx.max(bar.left() + 2.0 * k), bar.max.y),
         );
-        p.rect_filled(filled, CornerRadius::same(2), ACCENT);
+        p.rect_filled(filled, CornerRadius::same(rad), ACCENT);
     }
     p.circle_filled(
         egui::pos2(hx, cy),
-        if hovered { 5.5 } else { 4.0 },
+        if hovered { 5.5 * k } else { 4.0 * k },
         if hovered {
             Color32::WHITE
         } else {
