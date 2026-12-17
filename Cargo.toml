@@ -1,6 +1,6 @@
 [package]
 name = "spotylite"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 
 [dependencies]
@@ -29,6 +29,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

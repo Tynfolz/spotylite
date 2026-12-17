@@ -256,6 +256,8 @@ pub enum Req {
     Liked,
     Profile,
     Image(String),
+    /// Только фото исполнителя для фона витрины (без топ-треков и релизов).
+    ArtistImage { key: String, id: String, name: String },
     ToggleLike(String, bool),
     /// Создать плейлист в аккаунте `user`.
     CreatePlaylist {
@@ -335,6 +337,8 @@ pub enum Evt {
     /// Порция любимых треков и признак, что это последняя порция.
     LikedPage(Vec<Track>, bool),
     Profile(Profile),
+    /// Ссылка на фото исполнителя для фона витрин (None — не нашли).
+    ArtistImage { key: String, url: Option<String> },
     Image(String, Vec<u8>),
     /// Обложка не скачалась — попробуем позже (сеть бывает нестабильной).
     ImageFailed(String),
@@ -1718,6 +1722,57 @@ impl Api {
         a
     }
 
+    /// Только фото исполнителя — для фона витрин, когда в настройках
+    /// выбран «Исполнитель». Страницу целиком не грузим.
+    fn artist_image_url(&self, id: &str, name: &str) -> Option<String> {
+        let name = name.trim();
+        let mut resolved = id.trim().to_string();
+        if !resolved.is_empty() {
+            if let Some((_, a)) = cache_load::<Artist>(&format!("artist_{resolved}")) {
+                if let Some(u) = a.image.filter(|u| !u.is_empty()) {
+                    return Some(u);
+                }
+            }
+        }
+        if resolved.is_empty() && !name.is_empty() {
+            if let Some((_, a)) = find_cached_artist(name) {
+                if let Some(u) = a.image.clone().filter(|u| !u.is_empty()) {
+                    return Some(u);
+                }
+                if !a.id.is_empty() {
+                    resolved = a.id;
+                }
+            }
+        }
+        if resolved.is_empty() && !name.is_empty() {
+            let q = urlencoding::encode(name);
+            if let Ok(v) = self.get(&format!("/search?q={q}&type=artist&limit=1")) {
+                if let Some(a) = v
+                    .pointer("/artists/items")
+                    .and_then(|i| i.as_array())
+                    .and_then(|a| a.first())
+                {
+                    let fid = a.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let fname = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    if !fid.is_empty() && fname.eq_ignore_ascii_case(name) {
+                        resolved = fid.to_string();
+                        if let Some(u) = pick_image_url(a.get("images")) {
+                            return Some(u);
+                        }
+                    }
+                }
+            }
+        }
+        if !resolved.is_empty() {
+            if let Ok(v) = self.get(&format!("/artists/{resolved}")) {
+                if let Some(u) = pick_image_url(v.get("images")) {
+                    return Some(u);
+                }
+            }
+        }
+        None
+    }
+
     /// Треки релиза. Вызывается только после того, как пользователь открыл
     /// альбом/сингл. Пустой id — локальный релиз из «Любимых».
     fn album_tracks(&self, id: &str, name: &str, artist: &str) -> Vec<Track> {
@@ -1788,6 +1843,17 @@ fn rand_index(len: usize) -> usize {
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
     (x as usize) % len.max(1)
+}
+
+/// Берёт среднюю по размеру картинку из массива Spotify `images` (или первую).
+fn pick_image_url(images: Option<&serde_json::Value>) -> Option<String> {
+    images
+        .and_then(|i| i.as_array())
+        .and_then(|i| i.get(1).or_else(|| i.first()))
+        .and_then(|x| x.get("url"))
+        .and_then(|u| u.as_str())
+        .filter(|u| !u.is_empty())
+        .map(String::from)
 }
 
 /// Ищет исполнителя в закэшированных страницах `artist_*.json` по имени —
@@ -2639,6 +2705,10 @@ pub fn spawn(
                     Ok(b) => Some(Evt::Image(url, b)),
                     Err(e) => Some(Evt::Error(format!("Картинка: {e}"))),
                 },
+                Req::ArtistImage { key, id, name } => {
+                    let url = api.artist_image_url(&id, &name);
+                    Some(Evt::ArtistImage { key, url })
+                }
                 Req::ToggleLike(id, like) => {
                     // С 2026 старый /me/tracks отвечает 403 — сохраняем трек
                     // в библиотеку через актуальный /me/library.

@@ -37,8 +37,17 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.10",
+        "0.1.11",
         "сейчас",
+        &[
+            "На экране «Волны» текст песни теперь справа, а круг со спектром и винилом стал крупнее и занимает левую часть экрана.",
+            "На экране «Постер» под названием и метаданными трека появился текст песни с кнопкой «Обновить».",
+            "В настройках, в разделе «Витрины и нижняя панель», для «Винила», «Постера» и «Волн» можно выбрать фон: обложка текущего трека, фото исполнителя из Spotify или своё изображение (PNG/JPEG) с компьютера. Пока фото или файл не загружены, показывается обложка.",
+        ],
+    ),
+    (
+        "0.1.10",
+        "ранее",
         &[
             "В настройках появился выбор, с какой стороны показывать обложку на «Постере» — справа или слева; текст, перемотка и управление при этом переезжают на противоположную сторону.",
             "Для «Постера» и «Волн» добавлены ползунки «Размер элементов управления» (от 0,7× до 1,5×): они масштабируют перемотку, кнопки транспорта, ряд кнопок нижней панели и громкость на этих экранах.",
@@ -234,6 +243,41 @@ impl DiscSide {
     }
 }
 
+/// Откуда брать фон для экранов-«витрин».
+#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+enum BackdropKind {
+    /// Обложка альбома текущего трека (как раньше).
+    #[default]
+    Cover,
+    /// Фото исполнителя текущего трека из Spotify.
+    Artist,
+    /// Своё изображение из файла на компьютере.
+    Custom,
+}
+
+impl BackdropKind {
+    fn label(self) -> &'static str {
+        match self {
+            BackdropKind::Cover => "Альбом",
+            BackdropKind::Artist => "Исполнитель",
+            BackdropKind::Custom => "Своё изображение",
+        }
+    }
+
+    fn all() -> [BackdropKind; 3] {
+        [BackdropKind::Cover, BackdropKind::Artist, BackdropKind::Custom]
+    }
+}
+
+/// Выбор фона для одной витрины: откуда брать картинку и путь к своему файлу.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct BackdropPref {
+    kind: BackdropKind,
+    /// Путь к своему изображению (используется только при `kind == Custom`).
+    file: String,
+}
+
 /// Настройки приложения — хранятся в `%APPDATA%\MoyPleer\settings.json`.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -286,6 +330,12 @@ struct Settings {
     poster_cover_side: DiscSide,
     /// Размер элементов управления на «Волнах».
     waves_controls_scale: f32,
+    /// Фон экрана «Винил».
+    backdrop_vinyl: BackdropPref,
+    /// Фон экрана «Постер».
+    backdrop_poster: BackdropPref,
+    /// Фон экрана «Волны».
+    backdrop_waves: BackdropPref,
 }
 
 impl Default for Settings {
@@ -315,6 +365,9 @@ impl Default for Settings {
             poster_controls_scale: 1.0,
             poster_cover_side: DiscSide::Right,
             waves_controls_scale: 1.0,
+            backdrop_vinyl: BackdropPref::default(),
+            backdrop_poster: BackdropPref::default(),
+            backdrop_waves: BackdropPref::default(),
         }
     }
 }
@@ -705,6 +758,10 @@ struct App {
     requested_images: HashSet<String>,
     /// Сколько раз обложка не скачалась и когда пробовать снова.
     img_tries: HashMap<String, (u8, Instant)>,
+    /// Ссылки на фото исполнителей для фона витрин (ключ трека -> URL).
+    artist_art: HashMap<String, Option<String>>,
+    /// Уже запрашивали фото исполнителя по этому ключу.
+    artist_art_asked: HashSet<String>,
     /// Живой спектр звука для полосы перемотки.
     vis: visualizer::Visualizer,
     /// Угол поворота винила и его текущая угловая скорость (рад/с).
@@ -871,6 +928,8 @@ impl App {
             tex_tick: 0,
             requested_images: HashSet::new(),
             img_tries: HashMap::new(),
+            artist_art: HashMap::new(),
+            artist_art_asked: HashSet::new(),
             vis: visualizer::Visualizer::start(),
             spin_angle: 0.0,
             spin_speed: 0.0,
@@ -1189,6 +1248,143 @@ impl App {
                 None => break,
             }
         }
+    }
+
+    /// Ключ исполнителя для фото-фона витрин.
+    fn artist_art_key(t: &api::Track) -> String {
+        if let Some(id) = t
+            .artist_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            format!("id:{id}")
+        } else {
+            let name = t
+                .artist_names
+                .first()
+                .map(|s| s.as_str())
+                .unwrap_or_else(|| t.artists.split(',').next().unwrap_or("").trim());
+            format!("name:{}", name.to_lowercase())
+        }
+    }
+
+    /// Просит у API фото исполнителя текущего трека (один раз на ключ).
+    fn want_artist_art(&mut self, t: &api::Track) {
+        let key = Self::artist_art_key(t);
+        if self.artist_art_asked.contains(&key) {
+            return;
+        }
+        let name = t.artist_names.first().cloned().unwrap_or_else(|| {
+            t.artists
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        });
+        let id = t.artist_id.clone().unwrap_or_default();
+        if id.trim().is_empty() && name.trim().is_empty() {
+            return;
+        }
+        self.artist_art_asked.insert(key.clone());
+        self.req(api::Req::ArtistImage { key, id, name });
+    }
+
+    fn artist_art_url(&self, t: &api::Track) -> Option<String> {
+        self.artist_art
+            .get(&Self::artist_art_key(t))
+            .cloned()
+            .flatten()
+            .filter(|u| !u.is_empty())
+    }
+
+    /// Ключ текстуры для фона витрины по настройкам: обложка альбома,
+    /// фото исполнителя или своё изображение из файла. Если фото/файла
+    /// ещё нет — временно показывается обложка.
+    fn stage_backdrop_key(
+        &mut self,
+        ctx: &egui::Context,
+        t: Option<&api::Track>,
+        pref: &BackdropPref,
+    ) -> Option<String> {
+        let cover = || {
+            t.and_then(|t| t.image_big.clone().or_else(|| t.image.clone()))
+        };
+        match pref.kind {
+            BackdropKind::Artist => {
+                let t = t?;
+                if let Some(u) = self.artist_art_url(t) {
+                    self.want_image(Some(u.clone()));
+                    return Some(u);
+                }
+                self.want_artist_art(t);
+                let u = cover();
+                self.want_image(u.clone());
+                u
+            }
+            BackdropKind::Custom => {
+                let path = pref.file.trim();
+                if !path.is_empty() {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        // В ключ входят размер и время изменения файла: если
+                        // картинку заменили на диске, она загрузится заново.
+                        let mt = meta
+                            .modified()
+                            .ok()
+                            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        let key = format!("file:{path}:{mt}:{}", meta.len());
+                        if self.textures.contains_key(&key) {
+                            return Some(key);
+                        }
+                        if !self.requested_images.contains(&key) {
+                            self.requested_images.insert(key.clone());
+                            if let Ok(bytes) = std::fs::read(path) {
+                                if let Some(tex) = decode_texture(ctx, &key, &bytes) {
+                                    self.store_texture(key.clone(), tex);
+                                    return Some(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                let u = cover();
+                self.want_image(u.clone());
+                u
+            }
+            BackdropKind::Cover => {
+                let u = cover();
+                self.want_image(u.clone());
+                u
+            }
+        }
+    }
+
+    /// Рисует фон витрины с учётом выбранного в настройках источника.
+    /// `None` вместо трека — пустое состояние: своё изображение показывается
+    /// и без трека, а обложка/исполнитель — только когда трек есть.
+    fn stage_backdrop_opt(
+        &mut self,
+        ui: &egui::Ui,
+        t: Option<&api::Track>,
+        pref: &BackdropPref,
+        strength: u8,
+    ) {
+        let ctx = ui.ctx().clone();
+        let key = self.stage_backdrop_key(&ctx, t, pref);
+        self.hero_backdrop(ui, key.as_deref(), strength);
+    }
+
+    fn stage_backdrop(
+        &mut self,
+        ui: &egui::Ui,
+        t: &api::Track,
+        pref: &BackdropPref,
+        strength: u8,
+    ) {
+        self.stage_backdrop_opt(ui, Some(t), pref, strength);
     }
 
     /// Перейти на другой экран, запомнив текущий для кнопки «назад».
@@ -1617,6 +1813,12 @@ impl App {
                     if let Some(tex) = decode_texture(&self.ctx, &url, &bytes) {
                         self.store_texture(url, tex);
                     }
+                }
+                api::Evt::ArtistImage { key, url } => {
+                    if let Some(u) = &url {
+                        self.want_image(Some(u.clone()));
+                    }
+                    self.artist_art.insert(key, url);
                 }
                 api::Evt::ImageFailed(url) => {
                     // Дадим обложке ещё шанс: сеть может вернуться.
@@ -5015,8 +5217,9 @@ impl App {
         }
     }
 
-    /// Фон «витрины»: обложка текущего трека на весь экран, приглушённая
-    /// тёмным градиентом, чтобы поверх неё читался любой текст.
+    /// Фон «витрины»: картинка (обложка трека, фото исполнителя или своё
+    /// изображение) на весь экран, приглушённая тёмным градиентом, чтобы
+    /// поверх неё читался любой текст.
     fn hero_backdrop(&mut self, ui: &egui::Ui, cover: Option<&str>, strength: u8) {
         let rect = ui.max_rect().expand2(Vec2::new(24.0, 14.0));
         let tex = cover.and_then(|u| self.tex(u)).map(|t| t.id());
@@ -5421,9 +5624,8 @@ impl App {
         }
     }
 
-    /// Текст песни на «Виниле» — без рамки и карточки, единым блоком
-    /// с остальным содержимым экрана.
-    fn vinyl_lyrics_card(&mut self, ui: &mut egui::Ui, k: f32) {
+    /// Заголовок блока текста песни с кнопкой «Обновить».
+    fn lyrics_header(&mut self, ui: &mut egui::Ui, k: f32) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("ТЕКСТ ПЕСНИ")
@@ -5451,6 +5653,12 @@ impl App {
                 },
             );
         });
+    }
+
+    /// Текст песни на «Виниле» — без рамки и карточки, единым блоком
+    /// с остальным содержимым экрана.
+    fn vinyl_lyrics_card(&mut self, ui: &mut egui::Ui, k: f32) {
+        self.lyrics_header(ui, k);
         ui.add_space(6.0 * k);
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 196.0 * k),
@@ -5497,7 +5705,8 @@ impl App {
     fn now_playing_page(&mut self, ui: &mut egui::Ui) {
         self.tick_motion(ui.ctx());
         let Some(t) = self.now.clone() else {
-            self.hero_backdrop(ui, None, 0);
+            let pref = self.settings.backdrop_vinyl.clone();
+            self.stage_backdrop_opt(ui, None, &pref, 118);
             self.screen_tabs(ui, View::NowPlaying);
             immersive_empty(
                 ui,
@@ -5508,7 +5717,8 @@ impl App {
         let cover_url = t.image_big.clone().or_else(|| t.image.clone());
         self.want_image(cover_url.clone());
         self.want_image(t.image.clone());
-        self.hero_backdrop(ui, cover_url.as_deref(), 118);
+        let pref = self.settings.backdrop_vinyl.clone();
+        self.stage_backdrop(ui, &t, &pref, 118);
         self.screen_tabs(ui, View::NowPlaying);
 
         let liked = self.liked.contains(&t.uri);
@@ -5680,7 +5890,8 @@ impl App {
     fn poster_page(&mut self, ui: &mut egui::Ui) {
         self.tick_motion(ui.ctx());
         let Some(t) = self.now.clone() else {
-            self.hero_backdrop(ui, None, 0);
+            let pref = self.settings.backdrop_poster.clone();
+            self.stage_backdrop_opt(ui, None, &pref, 150);
             self.screen_tabs(ui, View::Poster);
             immersive_empty(ui, "Включи трек — и здесь появится постер.");
             return;
@@ -5688,7 +5899,8 @@ impl App {
         let cover_url = t.image_big.clone().or_else(|| t.image.clone());
         self.want_image(cover_url.clone());
         self.want_image(t.image.clone());
-        self.hero_backdrop(ui, cover_url.as_deref(), 150);
+        let pref = self.settings.backdrop_poster.clone();
+        self.stage_backdrop(ui, &t, &pref, 150);
         self.screen_tabs(ui, View::Poster);
 
         let tex_id = cover_url
@@ -5780,6 +5992,7 @@ impl App {
         };
 
         // --- типографика ---
+        let mut info_bottom = text_rect.top();
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(text_rect)
@@ -5850,6 +6063,7 @@ impl App {
                         RichText::new(meta.join("  ·  ")).size(12.5).color(MUT),
                     );
                 }
+                info_bottom = ui.min_rect().bottom();
             },
         );
 
@@ -5863,6 +6077,28 @@ impl App {
             egui::pos2(text_rect.left(), bottom - ctrl_h),
             egui::pos2(text_rect.right(), bottom),
         );
+        // --- текст песни между шапкой и управлением ---
+        let lyr_rect = Rect::from_min_max(
+            egui::pos2(text_rect.left(), info_bottom + 10.0),
+            egui::pos2(text_rect.right(), ctrl_rect.top() - 8.0),
+        );
+        if lyr_rect.height() >= 54.0 {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(lyr_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    self.lyrics_header(ui, 1.0);
+                    let body_h = (ui.available_height() - 4.0).max(24.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.lyrics_body(ui, Color32::TRANSPARENT, "np_lyrics", 1.0),
+                    );
+                },
+            );
+        }
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(ctrl_rect)
@@ -5890,63 +6126,27 @@ impl App {
         }
     }
 
-    /// «Волны»: круговой спектр звука вокруг вращающегося винила.
-    fn waves_page(&mut self, ui: &mut egui::Ui) {
-        self.tick_motion(ui.ctx());
-        let Some(t) = self.now.clone() else {
-            self.hero_backdrop(ui, None, 0);
-            self.screen_tabs(ui, View::Waves);
-            immersive_empty(ui, "Включи трек — спектр оживёт вокруг обложки.");
-            return;
-        };
-        let cover_url = t.image_big.clone().or_else(|| t.image.clone());
-        self.want_image(cover_url.clone());
-        self.want_image(t.image.clone());
-        self.hero_backdrop(ui, cover_url.as_deref(), 88);
-        self.screen_tabs(ui, View::Waves);
-
-        let tex_id = cover_url
-            .as_deref()
-            .and_then(|u| self.tex(u))
-            .map(|t| t.id());
-        let angle = self.spin_angle;
-        let letter: String = t.name.chars().next().map(|c| c.to_string()).unwrap_or_default();
-        let liked = self.liked.contains(&t.uri);
-        let area = ui.available_rect_before_wrap();
-        let w = area.width();
-        let cx = area.center().x;
-        let p = ui.painter().clone();
-
-        // Вертикальная раскладка: кольцо сверху, затем название, исполнитель,
-        // перемотка и управление. Если нижняя панель автоскрыта, под управлением
-        // появляется ещё ряд её кнопок. Управление масштабируется из настроек.
-        let vc = self.settings.waves_controls_scale.clamp(0.5, 2.0);
-        let extra = self.settings.auto_hide_bar;
-        let extra_h = if extra { 44.0 * vc } else { 0.0 };
-        let ctrl_y = area.bottom() - 36.0 * vc - extra_h;
-        let prog_y = ctrl_y - 62.0 * vc;
-        let title_y = prog_y - 58.0;
-        let artist_y = prog_y - 30.0;
-        let top_limit = area.top() + 4.0;
-        let bottom_limit = (title_y - 34.0).max(top_limit + 40.0);
-        let cy = (top_limit + bottom_limit) * 0.5;
-        let span = ((bottom_limit - top_limit) * 0.5)
-            .min(w * 0.36)
-            .clamp(58.0, 240.0);
-        let r_cover = (span * 0.34).clamp(44.0, 92.0);
-        let ring = r_cover + 12.0;
-        let bar_max = (span - ring).max(16.0);
-        let center = egui::pos2(cx, cy);
-
+    /// Рисует круговой спектр вокруг винила: свечение, столбики и центр-винил.
+    fn paint_waves_ring(
+        &self,
+        p: &egui::Painter,
+        center: egui::Pos2,
+        span: f32,
+        r_cover: f32,
+        ring: f32,
+        bar_max: f32,
+        tex_id: Option<egui::TextureId>,
+        angle: f32,
+        letter: &str,
+    ) {
         // Мягкое радиальное зелёное свечение позади кольца.
         paint_radial_glow(
-            &p,
+            p,
             center,
             span * 1.7 + 40.0,
             Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 54),
             Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 0),
         );
-
         // Круговой спектр: 96 столбиков, симметрично по обе стороны круга.
         let n = 96usize;
         let half = n / 2;
@@ -5974,143 +6174,204 @@ impl App {
             r_cover + 5.0,
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
         );
-        // В центре — тот же винил, только меньше.
         let disc_rect = Rect::from_center_size(center, Vec2::splat(r_cover * 2.0));
-        paint_vinyl(&p, disc_rect, tex_id, angle, &letter);
+        paint_vinyl(p, disc_rect, tex_id, angle, letter);
+    }
 
-        // Название и исполнитель.
-        let mut name = t.name.clone();
-        if name.chars().count() > 42 {
-            name = name.chars().take(41).collect::<String>() + "…";
-        }
-        p.text(
-            egui::pos2(cx, title_y),
-            Align2::CENTER_CENTER,
-            &name,
-            FontId::proportional(24.0),
-            TXT,
-        );
-        let mut art = t.artists.clone();
-        if art.chars().count() > 58 {
-            art = art.chars().take(57).collect::<String>() + "…";
-        }
-        p.text(
-            egui::pos2(cx, artist_y),
-            Align2::CENTER_CENTER,
-            &art,
-            FontId::proportional(14.0),
-            Color32::from_rgb(0xd0, 0xd8, 0xe1),
-        );
-
-        // Перемотка.
-        let pw = ((w * 0.5).clamp(200.0, 520.0) * vc).min(w - 40.0);
-        let prog_rect =
-            Rect::from_center_size(egui::pos2(cx, prog_y), Vec2::new(pw, 20.0 * vc));
-        let presp =
-            ui.interact(prog_rect, ui.id().with("waves_progress"), Sense::click_and_drag());
-        self.seek_from_pointer(&presp, prog_rect);
-        let dur = self.dur.max(1);
-        let played = if self.seeking { self.pos } else { self.shown_pos() };
-        let frac = (played as f32 / dur as f32).clamp(0.0, 1.0);
-        let bar_h = 4.0 * vc;
-        let line = Rect::from_center_size(
-            egui::pos2(cx, prog_y),
-            Vec2::new(prog_rect.width(), bar_h),
-        );
-        p.rect_filled(
-            line,
-            CornerRadius::same((2.0 * vc).round().max(1.0) as u8),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
-        );
-        if frac > 0.0 {
-            let fill = Rect::from_min_size(
-                line.min,
-                Vec2::new((line.width() * frac).max(4.0 * vc), bar_h),
-            );
-            p.rect_filled(
-                fill,
-                CornerRadius::same((2.0 * vc).round().max(1.0) as u8),
-                ACCENT,
-            );
-        }
-        let kx = line.left() + line.width() * frac;
-        let kr = if presp.hovered() || self.seeking {
-            6.5 * vc
-        } else {
-            4.5 * vc
+    /// «Волны»: большой круговой спектр звука вокруг вращающегося винила,
+    /// а справа — текст песни, перемотка и управление.
+    fn waves_page(&mut self, ui: &mut egui::Ui) {
+        self.tick_motion(ui.ctx());
+        let Some(t) = self.now.clone() else {
+            let pref = self.settings.backdrop_waves.clone();
+            self.stage_backdrop_opt(ui, None, &pref, 88);
+            self.screen_tabs(ui, View::Waves);
+            immersive_empty(ui, "Включи трек — спектр оживёт вокруг обложки.");
+            return;
         };
-        p.circle_filled(egui::pos2(kx, prog_y), kr, TXT);
-        p.text(
-            egui::pos2(line.left(), prog_y + 13.0 * vc),
-            Align2::LEFT_CENTER,
-            fmt_time(played),
-            FontId::proportional(11.0 * vc),
-            MUT,
-        );
-        p.text(
-            egui::pos2(line.right(), prog_y + 13.0 * vc),
-            Align2::RIGHT_CENTER,
-            fmt_time(dur),
-            FontId::proportional(11.0 * vc),
-            MUT,
-        );
+        let cover_url = t.image_big.clone().or_else(|| t.image.clone());
+        self.want_image(cover_url.clone());
+        self.want_image(t.image.clone());
+        let pref = self.settings.backdrop_waves.clone();
+        self.stage_backdrop(ui, &t, &pref, 88);
+        self.screen_tabs(ui, View::Waves);
 
-        // Кнопки управления.
-        let sp = (w * 0.16).clamp(40.0, 58.0) * vc;
-        let play_rect =
-            Rect::from_center_size(egui::pos2(cx, ctrl_y), Vec2::splat(56.0 * vc));
-        let prev_rect =
-            Rect::from_center_size(egui::pos2(cx - sp, ctrl_y), Vec2::splat(42.0 * vc));
-        let next_rect =
-            Rect::from_center_size(egui::pos2(cx + sp, ctrl_y), Vec2::splat(42.0 * vc));
-        let like_rect = Rect::from_center_size(
-            egui::pos2(cx - sp - 66.0 * vc, ctrl_y),
-            Vec2::splat(42.0 * vc),
-        );
-        let like_r = ui.interact(like_rect, ui.id().with("waves_like"), Sense::click());
-        paint_round_glyph(
-            &p,
-            like_rect,
-            if liked { "♥" } else { "♡" },
-            liked,
-            like_r.hovered(),
-        );
-        let prev_r = ui.interact(prev_rect, ui.id().with("waves_prev"), Sense::click());
-        paint_transport_btn(&p, prev_rect, Icon::Prev, prev_r.hovered(), false);
-        let play_r = ui.interact(play_rect, ui.id().with("waves_play"), Sense::click());
-        paint_transport_btn(
-            &p,
-            play_rect,
-            if self.playing { Icon::Pause } else { Icon::Play },
-            play_r.hovered(),
-            true,
-        );
-        let next_r = ui.interact(next_rect, ui.id().with("waves_next"), Sense::click());
-        paint_transport_btn(&p, next_rect, Icon::Next, next_r.hovered(), false);
+        let tex_id = cover_url
+            .as_deref()
+            .and_then(|u| self.tex(u))
+            .map(|t| t.id());
+        let angle = self.spin_angle;
+        let letter: String = t.name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        let liked = self.liked.contains(&t.uri);
+        let artists = t.artist_list();
+        let mut artist_click: Option<(String, String)> = None;
+        let area = ui.available_rect_before_wrap();
+        let w = area.width();
+        let h = area.height();
+        let vc = self.settings.waves_controls_scale.clamp(0.5, 2.0);
+        let extra = self.settings.auto_hide_bar;
+        let soft = Color32::from_rgb(0xd0, 0xd8, 0xe1);
 
-        if like_r.clicked() {
-            self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
-        }
-        if prev_r.clicked() {
-            self.skip_track(false);
-        }
-        if play_r.clicked() {
-            self.media_toggle_play();
-        }
-        if next_r.clicked() {
-            self.skip_track(true);
-        }
-        if extra {
-            let strip = Rect::from_min_max(
-                egui::pos2(area.left(), area.bottom() - 42.0 * vc),
-                egui::pos2(area.right(), area.bottom()),
+        if w >= 600.0 && h >= 300.0 {
+            // Широкая раскладка: слева — почти во всю высоту большой круг,
+            // справа — трек, текст песни и управление.
+            let extra_h = if extra { 44.0 * vc } else { 0.0 };
+            let body_bottom = area.bottom() - extra_h;
+            let lyr_w = (w * 0.32).clamp(220.0, 360.0);
+            let gap = 20.0;
+            let left_w = (w - lyr_w - gap).max(200.0);
+            let left_rect = Rect::from_min_max(
+                area.min,
+                egui::pos2(area.left() + left_w, body_bottom),
             );
+            let right_rect = Rect::from_min_max(
+                egui::pos2(area.right() - lyr_w, area.top()),
+                egui::pos2(area.right(), body_bottom),
+            );
+            let span = ((left_rect.height() * 0.5 - 10.0).min(left_w * 0.5 - 8.0))
+                .clamp(70.0, 340.0);
+            let r_cover = (span * 0.38).clamp(48.0, 130.0);
+            let ring = r_cover + 12.0;
+            let bar_max = (span - ring).max(16.0);
+            let center = left_rect.center();
+            let p = ui.painter().clone();
+            self.paint_waves_ring(
+                &p, center, span, r_cover, ring, bar_max, tex_id, angle, &letter,
+            );
+
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    .max_rect(strip)
-                    .layout(egui::Layout::top_down(egui::Align::Center)),
-                |ui| self.stage_extra_controls_scaled(ui, true, vc),
+                    .max_rect(right_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&t.name).size(20.0).strong().color(TXT),
+                        )
+                        .wrap(),
+                    );
+                    if artists.is_empty() {
+                        if !t.artists.is_empty() {
+                            ui.label(RichText::new(&t.artists).size(13.0).color(soft));
+                        }
+                    } else if let Some(c) =
+                        self.artist_links(ui, &artists, 13.0, soft)
+                    {
+                        artist_click = Some(c);
+                    }
+                    ui.add_space(4.0);
+                    self.lyrics_header(ui, vc);
+                    ui.add_space(2.0);
+                    let bottom_h = 118.0 * vc;
+                    let lyr_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), lyr_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.lyrics_body(
+                                ui,
+                                Color32::TRANSPARENT,
+                                "np_lyrics",
+                                vc.min(1.15),
+                            )
+                        },
+                    );
+                    self.hero_progress_scaled(ui, vc);
+                    ui.add_space(4.0);
+                    self.vinyl_transport(ui, &t, liked, false, vc);
+                },
             );
+            if extra {
+                let strip = Rect::from_min_max(
+                    egui::pos2(area.left(), area.bottom() - 42.0 * vc),
+                    egui::pos2(area.right(), area.bottom()),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(strip)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                    |ui| self.stage_extra_controls_scaled(ui, true, vc),
+                );
+            }
+        } else {
+            // Узкое окно (в том числе с открытой правой панелью): кольцо
+            // сверху, под ним управление, а текст песни — ниже в прокрутке.
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt("waves_narrow")
+                .show(ui, |ui| {
+                    let w = ui.available_width();
+                    let span = (w * 0.40).clamp(78.0, 170.0);
+                    let r_cover = (span * 0.38).clamp(40.0, 76.0);
+                    let ring = r_cover + 10.0;
+                    let bar_max = (span - ring).max(12.0);
+                    let (ring_area, _) = ui.allocate_exact_size(
+                        Vec2::new(w, span * 2.0 + 10.0),
+                        Sense::hover(),
+                    );
+                    let p = ui.painter().clone();
+                    self.paint_waves_ring(
+                        &p,
+                        ring_area.center(),
+                        span,
+                        r_cover,
+                        ring,
+                        bar_max,
+                        tex_id,
+                        angle,
+                        &letter,
+                    );
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&t.name).size(18.0).strong().color(TXT),
+                            )
+                            .wrap(),
+                        );
+                        if artists.is_empty() {
+                            if !t.artists.is_empty() {
+                                ui.label(RichText::new(&t.artists).size(12.5).color(soft));
+                            }
+                        } else if let Some(c) =
+                            self.artist_links(ui, &artists, 12.5, soft)
+                        {
+                            artist_click = Some(c);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    self.hero_progress_scaled(ui, vc);
+                    ui.add_space(4.0);
+                    self.vinyl_transport(ui, &t, liked, true, vc);
+                    if extra {
+                        ui.add_space(4.0);
+                        self.stage_extra_controls_scaled(ui, true, vc);
+                    }
+                    ui.add_space(10.0);
+                    self.lyrics_header(ui, vc);
+                    ui.add_space(4.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 230.0 * vc),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.lyrics_body(
+                                ui,
+                                Color32::TRANSPARENT,
+                                "np_lyrics",
+                                vc.min(1.15),
+                            )
+                        },
+                    );
+                    ui.add_space(12.0);
+                });
+        }
+
+        if let Some((id, name)) = artist_click {
+            if !name.is_empty() {
+                self.navigate(View::Artist(id, name));
+            }
         }
     }
 
@@ -6657,7 +6918,29 @@ impl App {
                     .size(11.5)
                     .color(MUT),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Фон витрин")
+                        .size(12.5)
+                        .strong()
+                        .color(TXT),
+                );
+                ui.label(
+                    RichText::new(
+                        "«Альбом» — обложка текущего трека, «Исполнитель» — фото артиста \
+                         из Spotify, «Своё изображение» — файл PNG или JPEG с компьютера. \
+                         Пока фото или файл не загрузились, показывается обложка.",
+                    )
+                    .size(11.0)
+                    .color(MUT),
+                );
+                ui.add_space(4.0);
+                changed |= backdrop_setting_ui(ui, "«Винил»:", &mut s.backdrop_vinyl);
+                ui.add_space(4.0);
+                changed |= backdrop_setting_ui(ui, "«Постер»:", &mut s.backdrop_poster);
+                ui.add_space(4.0);
+                changed |= backdrop_setting_ui(ui, "«Волны»:", &mut s.backdrop_waves);
+                ui.add_space(8.0);
                 changed |= ui
                     .checkbox(
                         &mut s.auto_hide_bar,
@@ -10235,6 +10518,111 @@ fn decode_texture(ctx: &egui::Context, url: &str, bytes: &[u8]) -> Option<egui::
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(url, color, egui::TextureOptions::LINEAR))
+}
+
+/// Нативный диалог выбора изображения (PNG/JPEG) на Windows.
+#[cfg(windows)]
+fn pick_image_file() -> Option<String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    // Фильтр: описание\0маска\0...\0\0
+    let filter: Vec<u16> = "Изображения PNG и JPEG\0*.png;*.jpg;*.jpeg\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("Выберите изображение для фона");
+    let mut file = vec![0u16; 1024];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    let os = std::ffi::OsString::from_wide(&file[..len]);
+    let s = os.to_string_lossy().to_string();
+    (!s.trim().is_empty()).then_some(s)
+}
+
+#[cfg(not(windows))]
+fn pick_image_file() -> Option<String> {
+    None
+}
+
+/// Настройка фона для одной витрины: «Альбом» / «Исполнитель» /
+/// «Своё изображение» + выбор файла PNG/JPEG.
+fn backdrop_setting_ui(ui: &mut egui::Ui, label: &str, pref: &mut BackdropPref) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(label).size(12.5).color(TXT));
+        for kind in BackdropKind::all() {
+            let hint = match kind {
+                BackdropKind::Cover => "Обложка альбома текущего трека",
+                BackdropKind::Artist => "Фото исполнителя текущего трека из Spotify",
+                BackdropKind::Custom => "Свой файл PNG или JPEG с компьютера",
+            };
+            changed |= ui
+                .radio_value(&mut pref.kind, kind, kind.label())
+                .on_hover_text(hint)
+                .changed();
+        }
+    });
+    if pref.kind == BackdropKind::Custom {
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Выбрать файл…").size(12.0).color(TXT))
+                        .fill(CARD)
+                        .corner_radius(6),
+                )
+                .on_hover_text("Выбрать изображение PNG или JPEG")
+                .clicked()
+            {
+                if let Some(path) = pick_image_file() {
+                    pref.file = path;
+                    changed = true;
+                }
+            }
+            let name = if pref.file.trim().is_empty() {
+                "файл не выбран".to_string()
+            } else {
+                std::path::Path::new(pref.file.trim())
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| pref.file.clone())
+            };
+            if !pref.file.trim().is_empty() {
+                ui.label(RichText::new(name).size(11.5).color(TXT))
+                    .on_hover_text(pref.file.clone());
+                if ui.small_button("Сбросить").clicked() {
+                    pref.file.clear();
+                    changed = true;
+                }
+            } else {
+                ui.label(RichText::new(name).size(11.5).color(MUT));
+            }
+        });
+        ui.label(
+            RichText::new(
+                "PNG или JPEG. Пока файл не выбран или не читается, на фоне остаётся обложка.",
+            )
+            .size(11.0)
+            .color(MUT),
+        );
+    }
+    changed
 }
 
 fn style(ctx: &egui::Context) {
