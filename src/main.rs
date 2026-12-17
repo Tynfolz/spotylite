@@ -5,6 +5,7 @@ mod net;
 mod oauth;
 mod player;
 mod shell;
+mod update;
 mod visualizer;
 
 use egui::{
@@ -36,8 +37,17 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.4",
+        "0.1.5",
         "сейчас",
+        &[
+            "Автообновление: при запуске плеер сам проверяет свежий релиз на GitHub.",
+            "Кнопка обновления в верхней панели и раздел «Обновление» в настройках: скачать новый exe, заменить файл и перезапустить плеер.",
+            "Версия приложения берётся из Cargo.toml и совпадает с тегом релиза.",
+        ],
+    ),
+    (
+        "0.1.4",
+        "ранее",
         &[
             "Глобальные медиа-клавиши: играть/пауза, следующий и предыдущий трек — работают, даже когда окно свёрнуто.",
             "Spotify Soloist запускается скрытым дочерним процессом и автоматически завершается вместе со spotylite, даже если приложение закрыли аварийно.",
@@ -409,6 +419,37 @@ fn menu_sep(ui: &mut egui::Ui) {
     ui.add_space(3.0);
 }
 
+/// Кнопка обновления: акцентная (главное действие) или обычная.
+fn upd_button(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
+    let (fill, col) = if primary {
+        (ACCENT, Color32::from_rgb(0x0a, 0x0c, 0x0f))
+    } else {
+        (CARD, TXT)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5).strong().color(col))
+            .fill(fill)
+            .corner_radius(8)
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+}
+
+/// Состояние обновления для интерфейса.
+#[derive(Clone)]
+enum UpdState {
+    Idle,
+    Checking,
+    UpToDate,
+    /// На GitHub есть более новый релиз.
+    Available(update::Release),
+    /// Новый exe скачивается в фоне.
+    Downloading(update::Release),
+    /// Новый exe скачан и ждёт установки.
+    Ready(update::Release, std::path::PathBuf),
+    /// Ошибка проверки или установки.
+    Failed(String),
+}
+
 struct App {
     ctx: egui::Context,
     screen: Screen,
@@ -592,6 +633,13 @@ struct App {
     tray_hint_shown: bool,
     /// Запрос подписки/отписки на исполнителя уже в работе.
     artist_follow_busy: bool,
+
+    /// Автообновление: канал фоновой проверки и загрузки.
+    upd_tx: Sender<update::Evt>,
+    upd_rx: Receiver<update::Evt>,
+    upd_state: UpdState,
+    /// Проверка запущена кнопкой в настройках — о результате сообщаем тостом.
+    upd_manual: bool,
 }
 
 impl App {
@@ -604,6 +652,7 @@ impl App {
         let (_, mix_rx) = channel();
         let (_, pl_rx) = channel();
         let (queue_tx, queue_rx) = channel();
+        let (upd_tx, upd_rx) = channel();
         let tokens = Arc::new(Mutex::new(oauth::Tokens::default()));
         let new_releases = api::cached_new_releases();
         let mut app = Self {
@@ -722,6 +771,10 @@ impl App {
             quitting: false,
             tray_hint_shown: false,
             artist_follow_busy: false,
+            upd_tx,
+            upd_rx,
+            upd_state: UpdState::Idle,
+            upd_manual: false,
         };
         // автовход, если токен уже есть
         if let Some(t) = oauth::load() {
@@ -763,7 +816,74 @@ impl App {
             app.dev_open = true;
             app.ctrl(api::Req::Devices);
         }
+        // Проверяем обновления в фоне сразу при запуске.
+        app.start_update_check(false);
         app
+    }
+
+    /// Спросить у GitHub последний релиз (в фоне).
+    fn start_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.upd_state,
+            UpdState::Checking | UpdState::Downloading(_) | UpdState::Ready(..)
+        ) {
+            return;
+        }
+        self.upd_state = UpdState::Checking;
+        self.upd_manual = manual;
+        let tx = self.upd_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let res = update::check();
+            let _ = tx.send(update::Evt::Checked(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Скачать новый exe релиза в фоне.
+    fn start_update_download(&mut self, rel: update::Release) {
+        let Some(url) = rel.asset_url.clone() else {
+            let msg = "В релизе нет файла spotylite.exe — скачайте вручную".to_string();
+            self.upd_state = UpdState::Failed(msg.clone());
+            self.toast(msg);
+            return;
+        };
+        self.upd_state = UpdState::Downloading(rel.clone());
+        let tx = self.upd_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let dest = update::downloaded_path();
+            let res = update::download(&url, &dest)
+                .map(|_| (rel.clone(), dest))
+                .map_err(|e| (rel, e));
+            let _ = tx.send(update::Evt::Downloaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Запустить установщик-копию и закрыться: он подменит exe и откроет плеер заново.
+    fn install_update(&mut self, path: &std::path::Path) {
+        let target = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("Не найти файл программы: {e}");
+                self.upd_state = UpdState::Failed(msg.clone());
+                self.toast(msg);
+                return;
+            }
+        };
+        match update::launch_installer(path, &target) {
+            Ok(()) => {
+                self.settings.save();
+                // Закрываемся по-настоящему: не прячем в трей, завершаем Soloist.
+                self.quitting = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.upd_state = UpdState::Failed(e.clone());
+                self.toast(e);
+            }
+        }
     }
 
     fn connect(&mut self) {
@@ -1169,6 +1289,39 @@ impl App {
                 shell::ShellEvent::Exit => {
                     self.quitting = true;
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        while let Ok(ev) = self.upd_rx.try_recv() {
+            match ev {
+                update::Evt::Checked(Ok(update::Check::UpToDate)) => {
+                    self.upd_state = UpdState::UpToDate;
+                    if self.upd_manual {
+                        self.toast(format!(
+                            "Установлена последняя версия v{}",
+                            update::CURRENT_VERSION
+                        ));
+                    }
+                }
+                update::Evt::Checked(Ok(update::Check::Newer(rel))) => {
+                    let v = rel.version.clone();
+                    self.upd_state = UpdState::Available(rel);
+                    self.toast(format!("Доступно обновление v{v}"));
+                }
+                update::Evt::Checked(Err(e)) => {
+                    self.upd_state = UpdState::Failed(e);
+                    if self.upd_manual {
+                        self.toast("Не удалось проверить обновления");
+                    }
+                }
+                update::Evt::Downloaded(Ok((rel, path))) => {
+                    self.upd_state = UpdState::Ready(rel, path);
+                    self.toast("Обновление скачано — можно обновляться");
+                }
+                update::Evt::Downloaded(Err((rel, e))) => {
+                    // Даём повторить попытку: возвращаем состояние «доступно».
+                    self.upd_state = UpdState::Available(rel);
+                    self.toast(format!("Не удалось скачать: {e}"));
                 }
             }
         }
@@ -3263,7 +3416,14 @@ impl App {
             let clock_here =
                 self.settings.clock && self.settings.clock_pos == ClockPos::TopRight;
             // Справа живут кружки окна и часы с именем — оставляем для них место.
-            let reserve = (if clock_here { 340.0 } else { 220.0 }) + 84.0 + 44.0;
+            let upd_pill = matches!(
+                self.upd_state,
+                UpdState::Available(_) | UpdState::Downloading(_) | UpdState::Ready(..)
+            );
+            let reserve = (if clock_here { 340.0 } else { 220.0 })
+                + 84.0
+                + 44.0
+                + if upd_pill { 170.0 } else { 0.0 };
             let resp = ui.add_sized(
                 [(ui.available_width() - reserve).max(120.0), 36.0],
                 egui::TextEdit::singleline(&mut self.search)
@@ -3341,6 +3501,34 @@ impl App {
                 }
                 ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
                 ui.add_space(6.0);
+                // Обновление: компактная кнопка в верхней панели, ведёт в настройки.
+                match &self.upd_state {
+                    UpdState::Available(rel) => {
+                        let label = format!("Обновление v{}", rel.version);
+                        if upd_button(ui, &label, true)
+                            .on_hover_text("Открыть настройки и скачать обновление")
+                            .clicked()
+                        {
+                            self.navigate(View::Settings);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    UpdState::Downloading(_) => {
+                        ui.label(RichText::new("Загрузка обновления…").size(12.0).color(ACCENT));
+                        ui.add_space(6.0);
+                    }
+                    UpdState::Ready(rel, _) => {
+                        let label = format!("Обновить до v{}", rel.version);
+                        if upd_button(ui, &label, true)
+                            .on_hover_text("Открыть настройки и перезапустить плеер")
+                            .clicked()
+                        {
+                            self.navigate(View::Settings);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    _ => {}
+                }
                 // Звоночек: новые релизы. Страница «Что нового» переехала
                 // вниз настроек.
                 let bell = icon_btn_state(ui, 30.0, Icon::Bell, self.bell_open)
@@ -5034,6 +5222,139 @@ impl App {
         }
     }
 
+    /// Раздел «Обновление» в настройках: версия, проверка, загрузка и установка.
+    fn update_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("ОБНОВЛЕНИЕ").size(11.0).strong().color(MUT));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Установлена версия v{}",
+                update::CURRENT_VERSION
+            ))
+            .size(12.5)
+            .color(TXT),
+        );
+        ui.add_space(4.0);
+        match self.upd_state.clone() {
+            UpdState::Idle => {
+                if upd_button(ui, "Проверить обновления", false).clicked() {
+                    self.start_update_check(true);
+                }
+            }
+            UpdState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Проверяю GitHub…").size(12.0).color(MUT));
+                });
+            }
+            UpdState::UpToDate => {
+                ui.label(
+                    RichText::new("У вас последняя версия.")
+                        .size(12.0)
+                        .color(ACCENT),
+                );
+                ui.add_space(4.0);
+                if upd_button(ui, "Проверить снова", false).clicked() {
+                    self.start_update_check(true);
+                }
+            }
+            UpdState::Available(rel) => {
+                ui.label(
+                    RichText::new(format!("Доступна версия v{}", rel.version))
+                        .size(12.5)
+                        .strong()
+                        .color(TXT),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if rel.asset_url.is_some() {
+                        if upd_button(ui, "Скачать обновление", true).clicked() {
+                            self.start_update_download(rel.clone());
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "В релизе нет готового spotylite.exe — скачайте вручную.",
+                            )
+                            .size(12.0)
+                            .color(MUT),
+                        );
+                    }
+                    if !rel.html_url.is_empty()
+                        && upd_button(ui, "Открыть релиз", false).clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl {
+                            url: rel.html_url.clone(),
+                            new_tab: true,
+                        });
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Новая версия скачается в фоне и установится при перезапуске.",
+                    )
+                    .size(11.5)
+                    .color(MUT),
+                );
+            }
+            UpdState::Downloading(_rel) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Скачиваю обновление с GitHub…")
+                            .size(12.0)
+                            .color(MUT),
+                    );
+                });
+            }
+            UpdState::Ready(rel, path) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Версия v{} скачана и готова к установке.",
+                        rel.version
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(ACCENT),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if upd_button(ui, "Обновить и перезапустить", true).clicked() {
+                        self.install_update(&path);
+                    }
+                    if !rel.html_url.is_empty()
+                        && upd_button(ui, "Открыть релиз", false).clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl {
+                            url: rel.html_url.clone(),
+                            new_tab: true,
+                        });
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Плеер и Soloist закроются, файл заменится и spotylite откроется заново.",
+                    )
+                    .size(11.5)
+                    .color(MUT),
+                );
+            }
+            UpdState::Failed(e) => {
+                ui.label(
+                    RichText::new(format!("Не удалось проверить обновления: {e}"))
+                        .size(12.0)
+                        .color(Color32::from_rgb(0xe0, 0x6c, 0x75)),
+                );
+                ui.add_space(4.0);
+                if upd_button(ui, "Проверить снова", false).clicked() {
+                    self.start_update_check(true);
+                }
+            }
+        }
+        ui.add_space(2.0);
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(RichText::new("Настройки").size(26.0).strong().color(TXT));
@@ -5058,6 +5379,8 @@ impl App {
                     ui.label(RichText::new(t).size(11.0).strong().color(MUT));
                     ui.add_space(4.0);
                 };
+
+                self.update_section(ui);
 
                 head(ui, "ВОСПРОИЗВЕДЕНИЕ");
                 changed |= ui
@@ -7882,6 +8205,13 @@ impl Drop for App {
 }
 
 fn main() -> eframe::Result<()> {
+    // Режим установщика: helper-копия ждёт выхода старого процесса,
+    // подменяет exe и запускает новую версию.
+    if let Some((new_exe, target, old_pid)) = update::helper_args() {
+        update::run_helper(&new_exe, &target, old_pid);
+        return Ok(());
+    }
+    update::cleanup_stale();
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn"),
     )
