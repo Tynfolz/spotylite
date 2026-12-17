@@ -37,8 +37,16 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.9",
+        "0.1.10",
         "сейчас",
+        &[
+            "В настройках появился выбор, с какой стороны показывать обложку на «Постере» — справа или слева; текст, перемотка и управление при этом переезжают на противоположную сторону.",
+            "Для «Постера» и «Волн» добавлены ползунки «Размер элементов управления» (от 0,7× до 1,5×): они масштабируют перемотку, кнопки транспорта, ряд кнопок нижней панели и громкость на этих экранах.",
+        ],
+    ),
+    (
+        "0.1.9",
+        "ранее",
         &[
             "Текст песни на «Виниле» больше не в рамке и без отдельной карточки — идёт единым блоком с остальным содержимым экрана, а «Обновить» стал простой текстовой ссылкой.",
             "В настройках появился ползунок «Размер элементов управления в «Виниле»» (от 0,7× до 1,5×): он меняет размер перемотки, кнопок транспорта, ряда кнопок нижней панели и громкости.",
@@ -272,6 +280,12 @@ struct Settings {
     vinyl_disc_side: DiscSide,
     /// Размер элементов управления на экране «Винил»: множитель к базовому.
     vinyl_controls_scale: f32,
+    /// Размер элементов управления на «Постере».
+    poster_controls_scale: f32,
+    /// С какой стороны обложка на «Постере».
+    poster_cover_side: DiscSide,
+    /// Размер элементов управления на «Волнах».
+    waves_controls_scale: f32,
 }
 
 impl Default for Settings {
@@ -298,6 +312,9 @@ impl Default for Settings {
             vinyl_big: false,
             vinyl_disc_side: DiscSide::Right,
             vinyl_controls_scale: 1.0,
+            poster_controls_scale: 1.0,
+            poster_cover_side: DiscSide::Right,
+            waves_controls_scale: 1.0,
         }
     }
 }
@@ -5690,25 +5707,49 @@ impl App {
         let p = ui.painter().clone();
 
         let show_cover = w > 640.0;
+        let cover_left = show_cover && self.settings.poster_cover_side == DiscSide::Left;
+        let vc = self.settings.poster_controls_scale.clamp(0.5, 2.0);
         let text_w = if show_cover { w * 0.60 } else { w - 10.0 };
+        let text_x = if cover_left { area.right() - text_w } else { area.left() };
         // Под текстом — мягкое затемнение, чтобы буквы не спорили с фоном.
-        paint_hgrad(
-            &p,
-            Rect::from_min_size(area.left_top(), Vec2::new(text_w, h)),
+        let (dark, clear) = (
             Color32::from_rgba_unmultiplied(7, 9, 12, 150),
             Color32::from_rgba_unmultiplied(7, 9, 12, 0),
+        );
+        paint_hgrad(
+            &p,
+            Rect::from_min_size(egui::pos2(text_x, area.top()), Vec2::new(text_w, h)),
+            if cover_left { clear } else { dark },
+            if cover_left { dark } else { clear },
         );
 
         let cover_sz = (h * 0.50).min(w * 0.30).clamp(170.0, 300.0);
         if show_cover {
-            let center = egui::pos2(
-                area.right() - cover_sz * 0.60 - 10.0,
-                area.top() + h * 0.46,
+            let cover_x = if cover_left {
+                area.left() + cover_sz * 0.60 + 10.0
+            } else {
+                area.right() - cover_sz * 0.60 - 10.0
+            };
+            let center = egui::pos2(cover_x, area.top() + h * 0.46);
+            paint_tilted_cover(
+                &p,
+                center,
+                cover_sz,
+                if cover_left { 0.075 } else { -0.075 },
+                tex_id,
+                &letter,
             );
-            paint_tilted_cover(&p, center, cover_sz, -0.075, tex_id, &letter);
             p.text(
-                egui::pos2(area.right() - 14.0, area.bottom() - 10.0),
-                Align2::RIGHT_BOTTOM,
+                if cover_left {
+                    egui::pos2(area.left() + 14.0, area.bottom() - 10.0)
+                } else {
+                    egui::pos2(area.right() - 14.0, area.bottom() - 10.0)
+                },
+                if cover_left {
+                    Align2::LEFT_BOTTOM
+                } else {
+                    Align2::RIGHT_BOTTOM
+                },
                 "SPOTYLITE  ·  NOW PLAYING",
                 FontId::proportional(10.0),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 110),
@@ -5717,10 +5758,17 @@ impl App {
 
         let top = area.top() + (h * 0.055).clamp(4.0, 26.0);
         let bottom = area.bottom() - (h * 0.045).clamp(6.0, 20.0);
-        let text_rect = Rect::from_min_max(
-            egui::pos2(area.left() + 2.0, top),
-            egui::pos2(area.left() + text_w.min(w - 6.0), bottom),
-        );
+        let text_rect = if cover_left {
+            Rect::from_min_max(
+                egui::pos2(area.right() - text_w, top),
+                egui::pos2(area.right() - 2.0, bottom),
+            )
+        } else {
+            Rect::from_min_max(
+                egui::pos2(area.left() + 2.0, top),
+                egui::pos2(area.left() + text_w.min(w - 6.0), bottom),
+            )
+        };
         let big = (w * 0.058).clamp(34.0, 64.0);
         let nchars = t.name.chars().count();
         let title_sz = if nchars > 34 {
@@ -5805,62 +5853,28 @@ impl App {
             },
         );
 
-        // --- перемотка и управление внизу слева ---
+        // --- перемотка и управление внизу текстовой колонки ---
         let ctrl_h = if self.settings.auto_hide_bar {
-            146.0
+            146.0 * vc
         } else {
-            96.0
+            96.0 * vc
         };
         let ctrl_rect = Rect::from_min_max(
-            egui::pos2(area.left() + 2.0, bottom - ctrl_h),
-            egui::pos2(area.left() + text_w.min(w - 6.0), bottom),
+            egui::pos2(text_rect.left(), bottom - ctrl_h),
+            egui::pos2(text_rect.right(), bottom),
         );
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(ctrl_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                self.hero_progress(ui);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let lb =
-                        glass_glyph_btn(ui, 38.0, if liked { "♥" } else { "♡" }, liked);
-                    if lb
-                        .on_hover_text(if liked {
-                            "Убрать из любимых"
-                        } else {
-                            "Добавить в любимые треки"
-                        })
-                        .clicked()
-                    {
-                        self.req(api::Req::ToggleLike(t.uri.clone(), !liked));
-                    }
-                    let prev = glass_icon_btn(ui, 38.0, Icon::Prev, false);
-                    if prev.on_hover_text("Предыдущий трек").clicked() {
-                        self.skip_track(false);
-                    }
-                    let play = glass_icon_btn(
-                        ui,
-                        52.0,
-                        if self.playing { Icon::Pause } else { Icon::Play },
-                        true,
-                    );
-                    if play
-                        .on_hover_text(if self.playing { "Пауза" } else { "Играть" })
-                        .clicked()
-                    {
-                        self.media_toggle_play();
-                    }
-                    let next = glass_icon_btn(ui, 38.0, Icon::Next, false);
-                    if next.on_hover_text("Следующий трек").clicked() {
-                        self.skip_track(true);
-                    }
-                });
+                ui.spacing_mut().item_spacing.y = 6.0 * vc;
+                self.hero_progress_scaled(ui, vc);
+                ui.horizontal(|ui| self.vinyl_transport_row(ui, &t, liked, vc));
                 if self.settings.auto_hide_bar {
                     // Нижняя панель на витринах скрыта — её кнопки переехали сюда.
-                    ui.add_space(8.0);
-                    self.stage_extra_controls(ui, false);
+                    ui.add_space(8.0 * vc);
+                    self.stage_extra_controls_scaled(ui, false, vc);
                 }
             },
         );
@@ -5905,11 +5919,12 @@ impl App {
 
         // Вертикальная раскладка: кольцо сверху, затем название, исполнитель,
         // перемотка и управление. Если нижняя панель автоскрыта, под управлением
-        // появляется ещё ряд её кнопок.
+        // появляется ещё ряд её кнопок. Управление масштабируется из настроек.
+        let vc = self.settings.waves_controls_scale.clamp(0.5, 2.0);
         let extra = self.settings.auto_hide_bar;
-        let extra_h = if extra { 44.0 } else { 0.0 };
-        let ctrl_y = area.bottom() - 36.0 - extra_h;
-        let prog_y = ctrl_y - 62.0;
+        let extra_h = if extra { 44.0 * vc } else { 0.0 };
+        let ctrl_y = area.bottom() - 36.0 * vc - extra_h;
+        let prog_y = ctrl_y - 62.0 * vc;
         let title_y = prog_y - 58.0;
         let artist_y = prog_y - 30.0;
         let top_limit = area.top() + 4.0;
@@ -5988,60 +6003,69 @@ impl App {
         );
 
         // Перемотка.
-        let pw = (w * 0.5).clamp(200.0, 520.0);
+        let pw = ((w * 0.5).clamp(200.0, 520.0) * vc).min(w - 40.0);
         let prog_rect =
-            Rect::from_center_size(egui::pos2(cx, prog_y), Vec2::new(pw, 20.0));
+            Rect::from_center_size(egui::pos2(cx, prog_y), Vec2::new(pw, 20.0 * vc));
         let presp =
             ui.interact(prog_rect, ui.id().with("waves_progress"), Sense::click_and_drag());
         self.seek_from_pointer(&presp, prog_rect);
         let dur = self.dur.max(1);
         let played = if self.seeking { self.pos } else { self.shown_pos() };
         let frac = (played as f32 / dur as f32).clamp(0.0, 1.0);
+        let bar_h = 4.0 * vc;
         let line = Rect::from_center_size(
             egui::pos2(cx, prog_y),
-            Vec2::new(prog_rect.width(), 4.0),
+            Vec2::new(prog_rect.width(), bar_h),
         );
         p.rect_filled(
             line,
-            CornerRadius::same(2),
+            CornerRadius::same((2.0 * vc).round().max(1.0) as u8),
             Color32::from_rgba_unmultiplied(255, 255, 255, 46),
         );
         if frac > 0.0 {
             let fill = Rect::from_min_size(
                 line.min,
-                Vec2::new((line.width() * frac).max(4.0), 4.0),
+                Vec2::new((line.width() * frac).max(4.0 * vc), bar_h),
             );
-            p.rect_filled(fill, CornerRadius::same(2), ACCENT);
+            p.rect_filled(
+                fill,
+                CornerRadius::same((2.0 * vc).round().max(1.0) as u8),
+                ACCENT,
+            );
         }
         let kx = line.left() + line.width() * frac;
-        let kr = if presp.hovered() || self.seeking { 6.5 } else { 4.5 };
+        let kr = if presp.hovered() || self.seeking {
+            6.5 * vc
+        } else {
+            4.5 * vc
+        };
         p.circle_filled(egui::pos2(kx, prog_y), kr, TXT);
         p.text(
-            egui::pos2(line.left(), prog_y + 13.0),
+            egui::pos2(line.left(), prog_y + 13.0 * vc),
             Align2::LEFT_CENTER,
             fmt_time(played),
-            FontId::proportional(11.0),
+            FontId::proportional(11.0 * vc),
             MUT,
         );
         p.text(
-            egui::pos2(line.right(), prog_y + 13.0),
+            egui::pos2(line.right(), prog_y + 13.0 * vc),
             Align2::RIGHT_CENTER,
             fmt_time(dur),
-            FontId::proportional(11.0),
+            FontId::proportional(11.0 * vc),
             MUT,
         );
 
         // Кнопки управления.
-        let sp = (w * 0.16).clamp(40.0, 58.0);
+        let sp = (w * 0.16).clamp(40.0, 58.0) * vc;
         let play_rect =
-            Rect::from_center_size(egui::pos2(cx, ctrl_y), Vec2::splat(56.0));
+            Rect::from_center_size(egui::pos2(cx, ctrl_y), Vec2::splat(56.0 * vc));
         let prev_rect =
-            Rect::from_center_size(egui::pos2(cx - sp, ctrl_y), Vec2::splat(42.0));
+            Rect::from_center_size(egui::pos2(cx - sp, ctrl_y), Vec2::splat(42.0 * vc));
         let next_rect =
-            Rect::from_center_size(egui::pos2(cx + sp, ctrl_y), Vec2::splat(42.0));
+            Rect::from_center_size(egui::pos2(cx + sp, ctrl_y), Vec2::splat(42.0 * vc));
         let like_rect = Rect::from_center_size(
-            egui::pos2(cx - sp - 66.0, ctrl_y),
-            Vec2::splat(42.0),
+            egui::pos2(cx - sp - 66.0 * vc, ctrl_y),
+            Vec2::splat(42.0 * vc),
         );
         let like_r = ui.interact(like_rect, ui.id().with("waves_like"), Sense::click());
         paint_round_glyph(
@@ -6078,14 +6102,14 @@ impl App {
         }
         if extra {
             let strip = Rect::from_min_max(
-                egui::pos2(area.left(), area.bottom() - 38.0),
+                egui::pos2(area.left(), area.bottom() - 42.0 * vc),
                 egui::pos2(area.right(), area.bottom()),
             );
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(strip)
                     .layout(egui::Layout::top_down(egui::Align::Center)),
-                |ui| self.stage_extra_controls(ui, true),
+                |ui| self.stage_extra_controls_scaled(ui, true, vc),
             );
         }
     }
@@ -6496,7 +6520,7 @@ impl App {
                     .checkbox(&mut s.explicit, "Показывать треки с пометкой 18+")
                     .changed();
 
-                head(ui, "ВИНИЛ И НИЖНЯЯ ПАНЕЛЬ");
+                head(ui, "ВИТРИНЫ И НИЖНЯЯ ПАНЕЛЬ");
                 changed |= ui
                     .scope(|ui| {
                         ui.spacing_mut().slider_width = 230.0;
@@ -6565,7 +6589,75 @@ impl App {
                             .changed();
                     }
                 });
+                ui.add_space(6.0);
+                changed |= ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width = 230.0;
+                        ui.add(
+                            egui::Slider::new(&mut s.poster_controls_scale, 0.7..=1.5)
+                                .fixed_decimals(2)
+                                .text("Размер элементов управления на «Постере»")
+                                .suffix("×"),
+                        )
+                        .on_hover_text(
+                            "Масштабирует перемотку, кнопки транспорта и ряд кнопок \
+                             нижней панели на экране «Постер».",
+                        )
+                        .changed()
+                    })
+                    .inner;
+                ui.label(
+                    RichText::new(format!(
+                        "Сейчас: {:.2}× — масштаб перемотки и кнопок на «Постере»",
+                        s.poster_controls_scale
+                    ))
+                    .size(11.5)
+                    .color(MUT),
+                );
                 ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Обложка на «Постере»:")
+                            .size(12.5)
+                            .color(TXT),
+                    );
+                    ui.add_space(2.0);
+                    for side in DiscSide::all() {
+                        changed |= ui
+                            .radio_value(&mut s.poster_cover_side, side, side.label())
+                            .on_hover_text(
+                                "С какой стороны показывать наклонённую обложку: \
+                                 текст и управление переезжают на другую сторону.",
+                            )
+                            .changed();
+                    }
+                });
+                ui.add_space(6.0);
+                changed |= ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width = 230.0;
+                        ui.add(
+                            egui::Slider::new(&mut s.waves_controls_scale, 0.7..=1.5)
+                                .fixed_decimals(2)
+                                .text("Размер элементов управления на «Волнах»")
+                                .suffix("×"),
+                        )
+                        .on_hover_text(
+                            "Масштабирует перемотку, кнопки транспорта и ряд кнопок \
+                             нижней панели на экране «Волны».",
+                        )
+                        .changed()
+                    })
+                    .inner;
+                ui.label(
+                    RichText::new(format!(
+                        "Сейчас: {:.2}× — масштаб перемотки и кнопок на «Волнах»",
+                        s.waves_controls_scale
+                    ))
+                    .size(11.5)
+                    .color(MUT),
+                );
+                ui.add_space(6.0);
                 changed |= ui
                     .checkbox(
                         &mut s.auto_hide_bar,
