@@ -37,8 +37,17 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.13",
+        "0.1.14",
         "сейчас",
+        &[
+            "В настройках, в категории «Левая панель», появился переключатель «Скрывать левую и верхнюю панели»: панели прячутся за края окна и плавно выезжают, когда курсор подходит к левому или верхнему краю. Работает во всех разделах, включая витрины.",
+            "Часы на витринах («Винил», «Постер», «Волны») теперь без тёмной подложки — только время и дата поверх фона.",
+            "Фотография исполнителя на «Постере» оформлена в том же стиле, что и обложка: квадратный снимок в рамке-«полароиде», чуть наклонённый, с подписью «Исполнитель».",
+        ],
+    ),
+    (
+        "0.1.13",
+        "ранее",
         &[
             "Настройки разложены по отдельным категориям: «Обновление», «Воспроизведение», «Витрины и панели», «Винил», «Постер», «Волны», «Фоны витрин», «Текст песен», «Размеры кнопок», «Часы», «Левая панель», «Главная страница», «Плейлисты года», «Устройство вывода», «Аккаунт», «Система» и «О программе».",
             "Новые ползунки размера текста песен: на «Виниле» (и в правой панели «Текст»), на «Постере» и на «Волнах».",
@@ -526,6 +535,9 @@ struct Settings {
     hide_top_stage: bool,
     /// Скрывать правую панель (очередь, недавнее, текст) на витринах.
     hide_right_stage: bool,
+    /// Скрывать верхнюю и левую панели: они выезжают при наведении
+    /// курсора на верхний или левый край окна.
+    hide_side_panels: bool,
     /// Где показывать часы на каждой витрине.
     clock_vinyl: StageClockPos,
     clock_poster: StageClockPos,
@@ -580,6 +592,7 @@ impl Default for Settings {
             backdrop_dim_waves: 1.0,
             hide_top_stage: false,
             hide_right_stage: false,
+            hide_side_panels: false,
             clock_vinyl: StageClockPos::TopRight,
             clock_poster: StageClockPos::TopRight,
             clock_waves: StageClockPos::TopRight,
@@ -1001,6 +1014,13 @@ struct App {
     last_activity: Instant,
     /// Текущая высота нижней панели (плавно едет к 110 или 0).
     bar_h: f32,
+    /// Скрытие верхней и левой панелей: открыты ли они сейчас курсором.
+    side_open: bool,
+    top_open: bool,
+    /// Текущая ширина левой панели (0 — спрятана, идёт выезд).
+    side_w_anim: f32,
+    /// Текущая высота верхней панели (0 — спрятана, идёт выезд).
+    top_h_anim: f32,
     settings: Settings,
     /// Когда настройки изменились — сохраняем чуть позже (при перетаскивании
     /// края панели не пишем файл на каждый кадр).
@@ -1164,6 +1184,10 @@ impl App {
             wave_vals: vec![0.0; visualizer::BANDS],
             last_activity: Instant::now(),
             bar_h: 110.0,
+            side_open: true,
+            top_open: true,
+            side_w_anim: 0.0,
+            top_h_anim: 0.0,
             settings: Settings::load(),
             settings_dirty: None,
             dragging: None,
@@ -1188,6 +1212,19 @@ impl App {
             upd_rx,
             upd_state: UpdState::Idle,
             upd_manual: false,
+        };
+        // Панели сразу в том состоянии, в котором их просят настройки.
+        app.side_open = !app.settings.hide_side_panels;
+        app.top_open = !app.settings.hide_side_panels;
+        app.side_w_anim = if app.settings.hide_side_panels {
+            0.0
+        } else {
+            app.settings.sidebar_w.clamp(96.0, 460.0)
+        };
+        app.top_h_anim = if app.settings.hide_side_panels {
+            0.0
+        } else {
+            62.0
         };
         // автовход, если токен уже есть
         if let Some(t) = oauth::load() {
@@ -2767,27 +2804,130 @@ impl App {
                 });
         }
 
+        // Автоскрытие верхней и левой панелей: спрятаны, пока курсор не
+        // подойдёт к левому или верхнему краю окна. Пока идёт перетаскивание
+        // или открыто меню, панели не закрываются.
+        let screen = ctx.screen_rect();
+        let ptr = ctx.input(|i| i.pointer.hover_pos());
+        let busy = ctx.input(|i| i.pointer.any_down())
+            || self.dragging.is_some()
+            || self.dev_open
+            || self.bell_open
+            || self.pl_dialog
+            || self.track_menu.is_some()
+            || self.pl_menu.is_some()
+            || self.pl_delete.is_some();
+        let full_side_w = self.settings.sidebar_w.clamp(96.0, 460.0);
+        let auto_panels = self.settings.hide_side_panels;
+        if auto_panels {
+            let near_left = ptr
+                .map(|p| p.x <= screen.left() + 8.0)
+                .unwrap_or(false);
+            let inside_side = ptr
+                .map(|p| {
+                    p.x <= screen.left() + full_side_w + 2.0
+                        && p.y <= screen.bottom() - self.bar_h + 2.0
+                })
+                .unwrap_or(false);
+            if near_left || (self.side_open && (inside_side || busy)) {
+                self.side_open = true;
+            } else if !busy {
+                self.side_open = false;
+            }
+            let top_left = screen.left() + self.side_w_anim - 2.0;
+            let near_top = ptr
+                .map(|p| p.y <= screen.top() + 8.0 && p.x >= top_left)
+                .unwrap_or(false);
+            let inside_top = ptr
+                .map(|p| p.y <= screen.top() + 64.0 && p.x >= top_left)
+                .unwrap_or(false);
+            if near_top || (self.top_open && (inside_top || busy)) {
+                self.top_open = true;
+            } else if !busy {
+                self.top_open = false;
+            }
+        } else {
+            self.side_open = true;
+            self.top_open = true;
+        }
+        let dt = ctx.input(|i| i.stable_dt.min(0.1));
+        let k = 1.0 - (-dt / 0.12).exp();
+        let side_target = if self.side_open { full_side_w } else { 0.0 };
+        let top_target = if self.top_open { 62.0 } else { 0.0 };
+        let mut panels_animating = false;
+        if (side_target - self.side_w_anim).abs() > 0.4 {
+            self.side_w_anim += (side_target - self.side_w_anim) * k;
+            panels_animating = true;
+        } else {
+            self.side_w_anim = side_target;
+        }
+        if (top_target - self.top_h_anim).abs() > 0.4 {
+            self.top_h_anim += (top_target - self.top_h_anim) * k;
+            panels_animating = true;
+        } else {
+            self.top_h_anim = top_target;
+        }
+        if panels_animating {
+            ctx.request_repaint();
+        }
+
         // Левую панель можно тянуть за правый край: узкая — только обложки,
         // широкая — обложки с названиями. В узком режиме отступы меньше,
         // чтобы обложки были крупнее.
         let compact_side = self.settings.compact_side || self.settings.sidebar_w < 165.0;
         let margin_x = if compact_side { 6 } else { 14 };
-        let side = egui::SidePanel::left("side")
-            .resizable(true)
-            .default_width(self.settings.sidebar_w.clamp(96.0, 460.0))
-            .width_range(96.0..=460.0)
-            .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(margin_x, 14)))
-            .show(ctx, |ui| self.sidebar(ui));
-        let w = side.response.rect.width();
-        if (w - self.settings.sidebar_w).abs() > 1.0 {
-            self.settings.sidebar_w = w;
-            self.settings_dirty = Some(Instant::now());
+        if self.side_w_anim > 1.0 {
+            let fully_shown = !auto_panels
+                || (self.side_open && self.side_w_anim >= full_side_w - 0.5);
+            let mut panel = egui::SidePanel::left("side").frame(
+                egui::Frame::NONE
+                    .fill(SIDEBAR)
+                    .inner_margin(egui::Margin::symmetric(margin_x, 14)),
+            );
+            if fully_shown {
+                panel = panel
+                    .resizable(true)
+                    .default_width(full_side_w)
+                    .width_range(96.0..=460.0);
+            } else {
+                panel = panel.resizable(false).exact_width(self.side_w_anim);
+            }
+            let side = panel.show(ctx, |ui| self.sidebar(ui));
+            if fully_shown {
+                let w = side.response.rect.width();
+                if (w - self.settings.sidebar_w).abs() > 1.0 {
+                    self.settings.sidebar_w = w;
+                    self.settings_dirty = Some(Instant::now());
+                }
+                self.side_w_anim = self.settings.sidebar_w.clamp(96.0, 460.0);
+            }
         }
 
         // Верхнюю панель с поиском на витринах можно скрыть совсем.
-        // Тогда три кружка окна рисуются запасным слоем в `window_chrome`.
-        let hide_topbar = stage && self.settings.hide_top_stage;
-        if !hide_topbar {
+        // При включённом автоскрытии панелей она прячется за верхний край
+        // и выезжает, когда курсор подходит к верху окна.
+        let hide_topbar = stage && self.settings.hide_top_stage && !auto_panels;
+        if auto_panels {
+            if self.top_h_anim > 1.0 {
+                egui::TopBottomPanel::top("top")
+                    .exact_height(self.top_h_anim)
+                    .frame(egui::Frame::NONE.fill(SIDEBAR))
+                    .show(ctx, |ui| {
+                        let panel = ui.max_rect();
+                        let full = Rect::from_min_size(
+                            panel.left_top(),
+                            Vec2::new(panel.width(), 62.0),
+                        );
+                        let inner = full.shrink2(Vec2::new(24.0, 12.0));
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| self.topbar(ui),
+                        );
+                    });
+            }
+        } else if !hide_topbar {
             egui::TopBottomPanel::top("top")
                 .exact_height(62.0)
                 .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(24, 12)))
@@ -2945,7 +3085,10 @@ impl App {
 
                 // Если верхняя панель на витрине скрыта, три кружка окна
                 // рисуем сами — иначе закрыть окно было бы нечем.
-                if is_stage(&self.view) && self.settings.hide_top_stage {
+                if is_stage(&self.view)
+                    && self.settings.hide_top_stage
+                    && !self.settings.hide_side_panels
+                {
                     let a = self.title_alpha.clamp(0.0, 1.0);
                     if a > 0.01 {
                         let tint = |c: egui::Color32| {
@@ -5603,7 +5746,7 @@ impl App {
     fn screen_tabs(&mut self, ui: &mut egui::Ui, active: View) {
         let clock_right = self.settings.clock
             && self.stage_clock_pos(&active) == StageClockPos::TopRight;
-        let dots_reserve = if self.settings.hide_top_stage {
+        let dots_reserve = if self.settings.hide_top_stage && !self.settings.hide_side_panels {
             76.0
         } else {
             0.0
@@ -5706,7 +5849,7 @@ impl App {
         let cw = 146.0 * cs;
         let ch = 42.0 * cs;
         let top_y = area.top() + 2.0;
-        let dots_reserve = if self.settings.hide_top_stage {
+        let dots_reserve = if self.settings.hide_top_stage && !self.settings.hide_side_panels {
             76.0
         } else {
             0.0
@@ -5773,19 +5916,7 @@ impl App {
         let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, ch));
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("stage_clock"));
         let p = ui.ctx().layer_painter(layer);
-        let radius = CornerRadius::same((ch * 0.5).clamp(8.0, 22.0) as u8);
-        // Полупрозрачная подложка, чтобы часы читались на любом фоне.
-        p.rect_filled(
-            rect,
-            radius,
-            Color32::from_rgba_unmultiplied(0x0b, 0x0d, 0x11, 200),
-        );
-        p.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-            egui::StrokeKind::Inside,
-        );
+        // Часы без подложки — только цифры и дата поверх фона витрины.
         let halign = match pos {
             StageClockPos::TopRight | StageClockPos::BottomRight => egui::Align::Max,
             StageClockPos::TopCenter => egui::Align::Center,
@@ -6476,8 +6607,18 @@ impl App {
                     .and_then(|(name, _)| name.chars().next())
                     .map(|c| c.to_string())
                     .unwrap_or_default();
-                paint_artist_avatar(&p, ac, artist_sz, artist_tex, &a_letter);
-                let label_y = (ac.y + artist_sz * 0.5 + 17.0).min(area.bottom() - 21.0);
+                // Фото исполнителя — такой же «полароид», как обложка,
+                // только меньше и наклонено в другую сторону.
+                paint_tilted_cover(
+                    &p,
+                    ac,
+                    artist_sz,
+                    if cover_left { -0.07 } else { 0.07 },
+                    artist_tex,
+                    &a_letter,
+                );
+                let label_y =
+                    (ac.y + artist_sz * 0.5 + 24.0 + 15.0).min(area.bottom() - 21.0);
                 p.text(
                     egui::pos2(ac.x, label_y),
                     Align2::CENTER_CENTER,
@@ -7740,6 +7881,26 @@ impl App {
                                     });
                                 }
                                 SettingsCat::Sidebar => {
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut s.hide_side_panels,
+                                            "Скрывать левую и верхнюю панели",
+                                        )
+                                        .on_hover_text(
+                                            "Левая панель прячется за левый край окна, верхняя — за верхний. \
+                                             Наведите курсор на левый край — выедет левая панель, на верхний — \
+                                             верхняя. Работает во всех разделах.",
+                                        )
+                                        .changed();
+                                    ui.label(
+                                        RichText::new(
+                                            "При включённом скрытии панели плавно выезжают, когда курсор \
+                                             подходит к левому или верхнему краю окна.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_space(6.0);
                                     changed |= ui
                                         .checkbox(&mut s.show_favorites, "Избранные плейлисты")
                                         .changed();
@@ -10473,69 +10634,6 @@ fn paint_tilted_cover(
             );
         }
     }
-}
-
-/// Круглая фотография исполнителя (аватарка) на «Постере»: мягкая тень,
-/// снимок, обрезанный по кругу, и тонкое кольцо. Пока фото не загрузилось,
-/// показывается круг-заглушка с первой буквой имени.
-fn paint_artist_avatar(
-    p: &egui::Painter,
-    center: egui::Pos2,
-    diameter: f32,
-    tex: Option<egui::TextureId>,
-    letter: &str,
-) {
-    let r = diameter * 0.5;
-    p.circle_filled(
-        egui::pos2(center.x, center.y + r * 0.07),
-        r + 4.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 86),
-    );
-    match tex {
-        Some(id) => {
-            let seg = 72usize;
-            let mut mesh = egui::Mesh::default();
-            mesh.texture_id = id;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: center,
-                uv: egui::pos2(0.5, 0.5),
-                color: Color32::WHITE,
-            });
-            for i in 0..=seg {
-                let a = i as f32 / seg as f32 * std::f32::consts::TAU;
-                let (s, c) = a.sin_cos();
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: egui::pos2(center.x + c * r, center.y + s * r),
-                    uv: egui::pos2(0.5 + 0.49 * c, 0.5 + 0.49 * s),
-                    color: Color32::WHITE,
-                });
-            }
-            for i in 0..seg as u32 {
-                mesh.add_triangle(0, i + 1, i + 2);
-            }
-            p.add(egui::Shape::mesh(mesh));
-        }
-        None => {
-            p.circle_filled(center, r, Color32::from_rgb(0x1a, 0x1f, 0x27));
-            p.text(
-                center,
-                Align2::CENTER_CENTER,
-                letter,
-                FontId::proportional(r * 0.82),
-                MUT,
-            );
-        }
-    }
-    p.circle_stroke(
-        center,
-        r,
-        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
-    );
-    p.circle_stroke(
-        center,
-        r + 3.0,
-        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 180)),
-    );
 }
 
 /// Тематический фон витрины, нарисованный процедурно: дерево
