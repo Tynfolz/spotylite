@@ -37,8 +37,16 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.11",
+        "0.1.12",
         "сейчас",
+        &[
+            "В настройках фона витрин появились тематические фоны, которые рисуются без картинок: у «Винила» — «Дерево (проигрыватель)» и «Тёмное дерево» (корпус проигрывателя с досками, волокнами и винтиками), у «Постера» — «Доска (пробковая)» и «Доска (тёмная)» (доска в рамке с цветными кнопками-пинами), у «Волн» — «Море» и «Море (закат)» (ночное небо с луной или закат с солнцем, дорожка на воде и бегущие волны).",
+            "Для «Винила», «Постера» и «Волн» добавлен ползунок «Затемнение фона» (от 0% до 100%): затемняющий градиент можно ослабить или отключить совсем.",
+        ],
+    ),
+    (
+        "0.1.11",
+        "ранее",
         &[
             "На экране «Волны» текст песни теперь справа, а круг со спектром и винилом стал крупнее и занимает левую часть экрана.",
             "На экране «Постер» под названием и метаданными трека появился текст песни с кнопкой «Обновить».",
@@ -253,6 +261,18 @@ enum BackdropKind {
     Artist,
     /// Своё изображение из файла на компьютере.
     Custom,
+    /// Тематический фон «Винила»: светлый деревянный корпус проигрывателя.
+    Wood,
+    /// Тематический фон «Винила»: тёмное, морёное дерево проигрывателя.
+    WoodDark,
+    /// Тематический фон «Постера»: пробковая доска с кнопками-пинами.
+    Board,
+    /// Тематический фон «Постера»: тёмная грифельная доска с кнопками-пинами.
+    BoardDark,
+    /// Тематический фон «Волн»: ночное море с луной и волнами.
+    Sea,
+    /// Тематический фон «Волн»: море на закате с солнцем у горизонта.
+    SeaSunset,
 }
 
 impl BackdropKind {
@@ -261,11 +281,54 @@ impl BackdropKind {
             BackdropKind::Cover => "Альбом",
             BackdropKind::Artist => "Исполнитель",
             BackdropKind::Custom => "Своё изображение",
+            BackdropKind::Wood => "Дерево (проигрыватель)",
+            BackdropKind::WoodDark => "Тёмное дерево",
+            BackdropKind::Board => "Доска (пробковая)",
+            BackdropKind::BoardDark => "Доска (тёмная)",
+            BackdropKind::Sea => "Море",
+            BackdropKind::SeaSunset => "Море (закат)",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            BackdropKind::Cover => "Обложка альбома текущего трека",
+            BackdropKind::Artist => "Фото исполнителя текущего трека из Spotify",
+            BackdropKind::Custom => "Свой файл PNG или JPEG с компьютера",
+            BackdropKind::Wood => {
+                "Светлый деревянный корпус проигрывателя: доски, волокна и тёплый блик"
+            }
+            BackdropKind::WoodDark => {
+                "Тёмный морёный корпус проигрывателя: почти чёрное дерево с волокнами"
+            }
+            BackdropKind::Board => {
+                "Пробковая доска в деревянной рамке с цветными кнопками-пинами"
+            }
+            BackdropKind::BoardDark => {
+                "Тёмная грифельная доска в рамке с цветными кнопками-пинами"
+            }
+            BackdropKind::Sea => "Ночное море: звёздное небо, луна и волны",
+            BackdropKind::SeaSunset => {
+                "Море на закате: тёплое небо, солнце у горизонта и волны"
+            }
         }
     }
 
     fn all() -> [BackdropKind; 3] {
         [BackdropKind::Cover, BackdropKind::Artist, BackdropKind::Custom]
+    }
+
+    /// Тематический фон, который рисуется процедурно, а не берётся из картинки.
+    fn is_theme(self) -> bool {
+        matches!(
+            self,
+            BackdropKind::Wood
+                | BackdropKind::WoodDark
+                | BackdropKind::Board
+                | BackdropKind::BoardDark
+                | BackdropKind::Sea
+                | BackdropKind::SeaSunset
+        )
     }
 }
 
@@ -336,6 +399,12 @@ struct Settings {
     backdrop_poster: BackdropPref,
     /// Фон экрана «Волны».
     backdrop_waves: BackdropPref,
+    /// Затемнение фона на «Виниле»: 0 — без затемнения, 1 — как обычно.
+    backdrop_dim_vinyl: f32,
+    /// Затемнение фона на «Постере»: 0 — без затемнения, 1 — как обычно.
+    backdrop_dim_poster: f32,
+    /// Затемнение фона на «Волнах»: 0 — без затемнения, 1 — как обычно.
+    backdrop_dim_waves: f32,
 }
 
 impl Default for Settings {
@@ -368,6 +437,9 @@ impl Default for Settings {
             backdrop_vinyl: BackdropPref::default(),
             backdrop_poster: BackdropPref::default(),
             backdrop_waves: BackdropPref::default(),
+            backdrop_dim_vinyl: 1.0,
+            backdrop_dim_poster: 1.0,
+            backdrop_dim_waves: 1.0,
         }
     }
 }
@@ -1359,22 +1431,38 @@ impl App {
                 self.want_image(u.clone());
                 u
             }
+            // Тематические фоны рисуются процедурно в `stage_backdrop_opt`.
+            BackdropKind::Wood
+            | BackdropKind::WoodDark
+            | BackdropKind::Board
+            | BackdropKind::BoardDark
+            | BackdropKind::Sea
+            | BackdropKind::SeaSunset => None,
         }
     }
 
     /// Рисует фон витрины с учётом выбранного в настройках источника.
-    /// `None` вместо трека — пустое состояние: своё изображение показывается
-    /// и без трека, а обложка/исполнитель — только когда трек есть.
+    /// `None` вместо трека — пустое состояние: своё изображение и
+    /// тематический фон показываются и без трека, а обложка/исполнитель —
+    /// только когда трек есть.
     fn stage_backdrop_opt(
         &mut self,
         ui: &egui::Ui,
         t: Option<&api::Track>,
         pref: &BackdropPref,
         strength: u8,
+        dim: f32,
     ) {
+        let dim = dim.clamp(0.0, 1.0);
+        if pref.kind.is_theme() {
+            let rect = ui.max_rect().expand2(Vec2::new(24.0, 14.0));
+            let time = (ui.input(|i| i.time) % 3600.0) as f32;
+            paint_theme_backdrop(ui.painter(), rect, pref.kind, time, dim);
+            return;
+        }
         let ctx = ui.ctx().clone();
         let key = self.stage_backdrop_key(&ctx, t, pref);
-        self.hero_backdrop(ui, key.as_deref(), strength);
+        self.hero_backdrop(ui, key.as_deref(), strength, dim);
     }
 
     fn stage_backdrop(
@@ -1383,8 +1471,9 @@ impl App {
         t: &api::Track,
         pref: &BackdropPref,
         strength: u8,
+        dim: f32,
     ) {
-        self.stage_backdrop_opt(ui, Some(t), pref, strength);
+        self.stage_backdrop_opt(ui, Some(t), pref, strength, dim);
     }
 
     /// Перейти на другой экран, запомнив текущий для кнопки «назад».
@@ -5219,8 +5308,16 @@ impl App {
 
     /// Фон «витрины»: картинка (обложка трека, фото исполнителя или своё
     /// изображение) на весь экран, приглушённая тёмным градиентом, чтобы
-    /// поверх неё читался любой текст.
-    fn hero_backdrop(&mut self, ui: &egui::Ui, cover: Option<&str>, strength: u8) {
+    /// поверх неё читался любой текст. `dim` (0..=1) — сила затемнения:
+    /// 0 отключает градиент полностью.
+    fn hero_backdrop(
+        &mut self,
+        ui: &egui::Ui,
+        cover: Option<&str>,
+        strength: u8,
+        dim: f32,
+    ) {
+        let dim = dim.clamp(0.0, 1.0);
         let rect = ui.max_rect().expand2(Vec2::new(24.0, 14.0));
         let tex = cover.and_then(|u| self.tex(u)).map(|t| t.id());
         let p = ui.painter().clone();
@@ -5250,15 +5347,15 @@ impl App {
         paint_vgrad(
             &p,
             rect,
-            Color32::from_rgba_unmultiplied(8, 10, 13, 110),
-            Color32::from_rgba_unmultiplied(8, 10, 13, 220),
+            Color32::from_rgba_unmultiplied(8, 10, 13, (110.0 * dim) as u8),
+            Color32::from_rgba_unmultiplied(8, 10, 13, (220.0 * dim) as u8),
         );
         // Слева темнее — там обычно текст.
         paint_hgrad(
             &p,
             rect,
-            Color32::from_rgba_unmultiplied(8, 10, 13, 110),
-            Color32::from_rgba_unmultiplied(8, 10, 13, 26),
+            Color32::from_rgba_unmultiplied(8, 10, 13, (110.0 * dim) as u8),
+            Color32::from_rgba_unmultiplied(8, 10, 13, (26.0 * dim) as u8),
         );
     }
 
@@ -5706,7 +5803,8 @@ impl App {
         self.tick_motion(ui.ctx());
         let Some(t) = self.now.clone() else {
             let pref = self.settings.backdrop_vinyl.clone();
-            self.stage_backdrop_opt(ui, None, &pref, 118);
+            let dim = self.settings.backdrop_dim_vinyl.clamp(0.0, 1.0);
+            self.stage_backdrop_opt(ui, None, &pref, 118, dim);
             self.screen_tabs(ui, View::NowPlaying);
             immersive_empty(
                 ui,
@@ -5718,7 +5816,8 @@ impl App {
         self.want_image(cover_url.clone());
         self.want_image(t.image.clone());
         let pref = self.settings.backdrop_vinyl.clone();
-        self.stage_backdrop(ui, &t, &pref, 118);
+        let dim = self.settings.backdrop_dim_vinyl.clamp(0.0, 1.0);
+        self.stage_backdrop(ui, &t, &pref, 118, dim);
         self.screen_tabs(ui, View::NowPlaying);
 
         let liked = self.liked.contains(&t.uri);
@@ -5891,7 +5990,8 @@ impl App {
         self.tick_motion(ui.ctx());
         let Some(t) = self.now.clone() else {
             let pref = self.settings.backdrop_poster.clone();
-            self.stage_backdrop_opt(ui, None, &pref, 150);
+            let dim = self.settings.backdrop_dim_poster.clamp(0.0, 1.0);
+            self.stage_backdrop_opt(ui, None, &pref, 150, dim);
             self.screen_tabs(ui, View::Poster);
             immersive_empty(ui, "Включи трек — и здесь появится постер.");
             return;
@@ -5900,7 +6000,8 @@ impl App {
         self.want_image(cover_url.clone());
         self.want_image(t.image.clone());
         let pref = self.settings.backdrop_poster.clone();
-        self.stage_backdrop(ui, &t, &pref, 150);
+        let dim = self.settings.backdrop_dim_poster.clamp(0.0, 1.0);
+        self.stage_backdrop(ui, &t, &pref, 150, dim);
         self.screen_tabs(ui, View::Poster);
 
         let tex_id = cover_url
@@ -6184,7 +6285,8 @@ impl App {
         self.tick_motion(ui.ctx());
         let Some(t) = self.now.clone() else {
             let pref = self.settings.backdrop_waves.clone();
-            self.stage_backdrop_opt(ui, None, &pref, 88);
+            let dim = self.settings.backdrop_dim_waves.clamp(0.0, 1.0);
+            self.stage_backdrop_opt(ui, None, &pref, 88, dim);
             self.screen_tabs(ui, View::Waves);
             immersive_empty(ui, "Включи трек — спектр оживёт вокруг обложки.");
             return;
@@ -6193,7 +6295,8 @@ impl App {
         self.want_image(cover_url.clone());
         self.want_image(t.image.clone());
         let pref = self.settings.backdrop_waves.clone();
-        self.stage_backdrop(ui, &t, &pref, 88);
+        let dim = self.settings.backdrop_dim_waves.clamp(0.0, 1.0);
+        self.stage_backdrop(ui, &t, &pref, 88, dim);
         self.screen_tabs(ui, View::Waves);
 
         let tex_id = cover_url
@@ -6929,17 +7032,40 @@ impl App {
                     RichText::new(
                         "«Альбом» — обложка текущего трека, «Исполнитель» — фото артиста \
                          из Spotify, «Своё изображение» — файл PNG или JPEG с компьютера. \
-                         Пока фото или файл не загрузились, показывается обложка.",
+                         Пока фото или файл не загрузились, показывается обложка. \
+                         У каждой витрины есть по два тематических фона: у «Винила» — \
+                         светлое и тёмное дерево проигрывателя, у «Постера» — пробковая \
+                         и тёмная доска с кнопками, у «Волн» — ночное море и море на \
+                         закате. Ползунок «Затемнение фона» регулирует затемнение под \
+                         текстом вплоть до полного отключения (0%).",
                     )
                     .size(11.0)
                     .color(MUT),
                 );
                 ui.add_space(4.0);
-                changed |= backdrop_setting_ui(ui, "«Винил»:", &mut s.backdrop_vinyl);
+                changed |= backdrop_setting_ui(
+                    ui,
+                    "«Винил»:",
+                    &mut s.backdrop_vinyl,
+                    &[BackdropKind::Wood, BackdropKind::WoodDark],
+                    &mut s.backdrop_dim_vinyl,
+                );
                 ui.add_space(4.0);
-                changed |= backdrop_setting_ui(ui, "«Постер»:", &mut s.backdrop_poster);
+                changed |= backdrop_setting_ui(
+                    ui,
+                    "«Постер»:",
+                    &mut s.backdrop_poster,
+                    &[BackdropKind::Board, BackdropKind::BoardDark],
+                    &mut s.backdrop_dim_poster,
+                );
                 ui.add_space(4.0);
-                changed |= backdrop_setting_ui(ui, "«Волны»:", &mut s.backdrop_waves);
+                changed |= backdrop_setting_ui(
+                    ui,
+                    "«Волны»:",
+                    &mut s.backdrop_waves,
+                    &[BackdropKind::Sea, BackdropKind::SeaSunset],
+                    &mut s.backdrop_dim_waves,
+                );
                 ui.add_space(8.0);
                 changed |= ui
                     .checkbox(
@@ -9690,6 +9816,606 @@ fn paint_tilted_cover(
     }
 }
 
+/// Тематический фон витрины, нарисованный процедурно: дерево
+/// («Винил»), пробковая доска («Постер») или море («Волны»).
+fn paint_theme_backdrop(
+    p: &egui::Painter,
+    rect: Rect,
+    kind: BackdropKind,
+    time: f32,
+    dim: f32,
+) {
+    match kind {
+        BackdropKind::Wood => paint_backdrop_wood(p, rect, false, dim),
+        BackdropKind::WoodDark => paint_backdrop_wood(p, rect, true, dim),
+        BackdropKind::Board => paint_backdrop_board(p, rect, false, dim),
+        BackdropKind::BoardDark => paint_backdrop_board(p, rect, true, dim),
+        BackdropKind::Sea => paint_backdrop_sea(p, rect, time, dim),
+        BackdropKind::SeaSunset => paint_backdrop_sea_sunset(p, rect, time, dim),
+        _ => {}
+    }
+}
+
+/// «Дерево»: деревянный корпус проигрывателя — доски, волокна,
+/// тёплый блик сверху и винтики в углах. Диск и тонарм рисуются поверх.
+/// `dark` — тёмный морёный вариант (почти чёрное дерево).
+fn paint_backdrop_wood(p: &egui::Painter, rect: Rect, dark: bool, dim: f32) {
+    let w = rect.width();
+    let h = rect.height();
+    let dim = dim.clamp(0.0, 1.0);
+    // Ореховый корпус: светлее сверху, темнее снизу. В тёмном варианте —
+    // морёное дерево: глубокие тёмно-коричневые тона.
+    let (top_col, bot_col) = if dark {
+        (Color32::from_rgb(38, 25, 17), Color32::from_rgb(14, 9, 7))
+    } else {
+        (Color32::from_rgb(74, 46, 27), Color32::from_rgb(36, 22, 13))
+    };
+    paint_vgrad(p, rect, top_col, bot_col);
+    // Доски корпуса: горизонтальные полосы с лёгким перепадом тона и швами.
+    let planks = 4usize;
+    for i in 0..planks {
+        let y0 = rect.top() + h * i as f32 / planks as f32;
+        let y1 = rect.top() + h * (i + 1) as f32 / planks as f32;
+        let band = Rect::from_min_max(
+            egui::pos2(rect.left(), y0),
+            egui::pos2(rect.right(), y1),
+        );
+        let tone = if i % 2 == 0 { 255u8 } else { 0u8 };
+        p.rect_filled(
+            band,
+            0.0,
+            Color32::from_rgba_unmultiplied(tone, tone, tone, if dark { 5 } else { 7 }),
+        );
+        if i > 0 {
+            p.line_segment(
+                [egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y0)],
+                Stroke::new(
+                    1.6_f32,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 96 } else { 74 }),
+                ),
+            );
+            p.line_segment(
+                [
+                    egui::pos2(rect.left(), y0 + 1.8),
+                    egui::pos2(rect.right(), y0 + 1.8),
+                ],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        210,
+                        160,
+                        if dark { 9 } else { 14 },
+                    ),
+                ),
+            );
+        }
+    }
+    // Волокна дерева: длинные волнистые линии двух оттенков.
+    let lines = 56usize;
+    for i in 0..lines {
+        let seed = i as u32 * 13 + 5;
+        let base_y = rect.top() + h * (i as f32 + 0.5) / lines as f32;
+        let amp = 2.0 + 3.0 * hash01(seed);
+        let freq = 0.0035 + 0.003 * hash01(seed + 1);
+        let phase = hash01(seed + 2) * std::f32::consts::TAU;
+        let bright = i % 2 == 0;
+        let col = if bright {
+            if dark {
+                Color32::from_rgba_unmultiplied(
+                    150,
+                    112,
+                    80,
+                    (6.0 + 10.0 * hash01(seed + 3)) as u8,
+                )
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    205,
+                    150,
+                    (8.0 + 12.0 * hash01(seed + 3)) as u8,
+                )
+            }
+        } else if dark {
+            Color32::from_rgba_unmultiplied(
+                0,
+                0,
+                0,
+                (34.0 + 34.0 * hash01(seed + 4)) as u8,
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(
+                20,
+                10,
+                5,
+                (24.0 + 24.0 * hash01(seed + 4)) as u8,
+            )
+        };
+        let steps = 32usize;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let x = rect.left() + w * s as f32 / steps as f32;
+            let y = base_y
+                + (x * freq + phase).sin() * amp
+                + (x * freq * 2.3 + phase * 1.7).sin() * amp * 0.35;
+            pts.push(egui::pos2(x, y));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(1.0_f32, col)));
+    }
+    // Тёплый блик сверху-слева, как от лампы над проигрывателем.
+    paint_radial_glow(
+        p,
+        egui::pos2(rect.left() + w * 0.22, rect.top() + h * 0.10),
+        w.max(h) * 0.55,
+        Color32::from_rgba_unmultiplied(255, 198, 130, if dark { 24 } else { 40 }),
+        Color32::from_rgba_unmultiplied(255, 198, 130, 0),
+    );
+    // Фаска корпуса: тёмная внешняя кромка и светлый внутренний кант.
+    p.rect_stroke(
+        rect.shrink(2.0),
+        CornerRadius::same(14),
+        Stroke::new(4.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 92)),
+        egui::StrokeKind::Inside,
+    );
+    p.rect_stroke(
+        rect.shrink(11.0),
+        CornerRadius::same(10),
+        Stroke::new(
+            2.0_f32,
+            Color32::from_rgba_unmultiplied(255, 220, 170, if dark { 18 } else { 26 }),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    // Винтики в углах корпуса.
+    let metal = if dark {
+        Color32::from_rgb(0x6e, 0x68, 0x5e)
+    } else {
+        Color32::from_rgb(0x8c, 0x84, 0x74)
+    };
+    let slot = if dark {
+        Color32::from_rgb(0x1c, 0x18, 0x14)
+    } else {
+        Color32::from_rgb(0x39, 0x34, 0x2b)
+    };
+    for (fx, fy) in [(0.028, 0.085), (0.972, 0.085), (0.028, 0.915), (0.972, 0.915)] {
+        let c = egui::pos2(rect.left() + w * fx, rect.top() + h * fy);
+        p.circle_filled(
+            egui::pos2(c.x + 1.2, c.y + 1.6),
+            5.6,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+        );
+        p.circle_filled(c, 5.0, metal);
+        p.circle_stroke(
+            c,
+            5.0,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 54)),
+        );
+        p.line_segment(
+            [
+                egui::pos2(c.x - 3.0, c.y - 1.3),
+                egui::pos2(c.x + 3.0, c.y + 1.3),
+            ],
+            Stroke::new(1.2_f32, slot),
+        );
+    }
+    // Затемнение для читаемости: сверху чуть, снизу плотнее, слева темнее.
+    let top_a = ((if dark { 52.0 } else { 82.0 }) * dim) as u8;
+    let bot_a = ((if dark { 172.0 } else { 196.0 }) * dim) as u8;
+    let left_a = ((if dark { 44.0 } else { 70.0 }) * dim) as u8;
+    let right_a = ((if dark { 12.0 } else { 18.0 }) * dim) as u8;
+    paint_vgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(8, 10, 13, top_a),
+        Color32::from_rgba_unmultiplied(8, 10, 13, bot_a),
+    );
+    paint_hgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(8, 10, 13, left_a),
+        Color32::from_rgba_unmultiplied(8, 10, 13, right_a),
+    );
+}
+
+/// «Доска»: пробковая доска в деревянной рамке с цветными кнопками-пинами.
+/// `dark` — тёмная грифельная доска в тёмной раме. `dim` — сила затемнения
+/// фона для читаемости (0 — без затемнения, 1 — как обычно).
+fn paint_backdrop_board(p: &egui::Painter, rect: Rect, dark: bool, dim: f32) {
+    let w = rect.width();
+    let h = rect.height();
+    let dim = dim.clamp(0.0, 1.0);
+    // Деревянная рамка вокруг доски.
+    let (frame_top, frame_bot) = if dark {
+        (Color32::from_rgb(40, 26, 17), Color32::from_rgb(21, 13, 8))
+    } else {
+        (Color32::from_rgb(60, 38, 24), Color32::from_rgb(35, 21, 12))
+    };
+    paint_vgrad(p, rect, frame_top, frame_bot);
+    let frame = 16.0;
+    let cork = rect.shrink(frame);
+    // Поверхность доски: пробка — тёплый песочный градиент, тёмный
+    // вариант — графитовая доска холодного сине-серого оттенка.
+    let (surface_top, surface_bot) = if dark {
+        (Color32::from_rgb(48, 58, 68), Color32::from_rgb(22, 28, 36))
+    } else {
+        (Color32::from_rgb(102, 72, 44), Color32::from_rgb(68, 47, 29))
+    };
+    paint_vgrad(p, cork, surface_top, surface_bot);
+    // Крупные мягкие пятна/разводы.
+    for i in 0..18u32 {
+        let seed = i * 5 + 1;
+        let pos = egui::pos2(
+            cork.left() + cork.width() * hash01(seed),
+            cork.top() + cork.height() * hash01(seed + 1),
+        );
+        let r = 16.0 + 42.0 * hash01(seed + 2);
+        let col = if i % 2 == 0 {
+            if dark {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 26)
+            } else {
+                Color32::from_rgba_unmultiplied(42, 26, 13, 26)
+            }
+        } else if dark {
+            Color32::from_rgba_unmultiplied(200, 214, 228, 12)
+        } else {
+            Color32::from_rgba_unmultiplied(200, 154, 102, 22)
+        };
+        p.circle_filled(pos, r, col);
+    }
+    // Мелкая крошка пробки / меловая пыль: светлые и тёмные точки.
+    let area = cork.width() * cork.height();
+    let n = ((area / 420.0) as usize).clamp(260, 1600);
+    for i in 0..n {
+        let seed = i as u32 * 4 + 100_003;
+        let pos = egui::pos2(
+            cork.left() + cork.width() * hash01(seed),
+            cork.top() + cork.height() * hash01(seed + 1),
+        );
+        let r = 0.7 + 2.1 * hash01(seed + 2);
+        let pick = hash01(seed + 3);
+        let col = if i % 2 == 0 {
+            if dark {
+                Color32::from_rgba_unmultiplied(0, 0, 0, (28.0 + 28.0 * pick) as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    40,
+                    24,
+                    12,
+                    (42.0 + 58.0 * pick) as u8,
+                )
+            }
+        } else if dark {
+            Color32::from_rgba_unmultiplied(
+                198,
+                212,
+                224,
+                (8.0 + 20.0 * pick) as u8,
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(
+                214,
+                170,
+                118,
+                (26.0 + 46.0 * pick) as u8,
+            )
+        };
+        p.circle_filled(pos, r, col);
+    }
+    // Тень от рамки на пробке и тонкий светлый кант рамки.
+    p.rect_stroke(
+        cork,
+        CornerRadius::ZERO,
+        Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 92)),
+        egui::StrokeKind::Inside,
+    );
+    p.rect_stroke(
+        cork.expand(1.0),
+        CornerRadius::ZERO,
+        Stroke::new(
+            1.5_f32,
+            Color32::from_rgba_unmultiplied(255, 220, 170, 34),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    p.rect_stroke(
+        rect.shrink(1.5),
+        CornerRadius::same(8),
+        Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 84)),
+        egui::StrokeKind::Inside,
+    );
+    // Кнопки-пины, воткнутые в доску по краям.
+    let pins: [(f32, f32, Color32); 6] = [
+        (0.024, 0.15, Color32::from_rgb(0xd9, 0x4b, 0x45)),
+        (0.976, 0.13, Color32::from_rgb(0x1d, 0xb9, 0x54)),
+        (0.024, 0.83, Color32::from_rgb(0x4a, 0x90, 0xd9)),
+        (0.976, 0.85, Color32::from_rgb(0xe6, 0xb4, 0x3c)),
+        (0.42, 0.035, Color32::from_rgb(0xe6, 0xb4, 0x3c)),
+        (0.63, 0.04, Color32::from_rgb(0xd9, 0x4b, 0x45)),
+    ];
+    let pr = (w.min(h) * 0.008).clamp(5.0, 8.0);
+    for (fx, fy, col) in pins {
+        let c = egui::pos2(rect.left() + w * fx, rect.top() + h * fy);
+        p.circle_filled(
+            egui::pos2(c.x + pr * 0.45, c.y + pr * 0.6),
+            pr * 1.05,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 96),
+        );
+        p.circle_filled(c, pr, col);
+        p.circle_stroke(
+            c,
+            pr,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 72)),
+        );
+        p.circle_filled(
+            egui::pos2(c.x - pr * 0.32, c.y - pr * 0.34),
+            pr * 0.32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+        );
+    }
+    // Затемнение для читаемости текста и управления (с учётом ползунка).
+    let veil = (if dark { 26.0 } else { 34.0 } * dim) as u8;
+    p.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(8, 10, 13, veil));
+    let top_a = ((if dark { 44.0 } else { 62.0 }) * dim) as u8;
+    let bot_a = ((if dark { 176.0 } else { 196.0 }) * dim) as u8;
+    paint_vgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(8, 10, 13, top_a),
+        Color32::from_rgba_unmultiplied(8, 10, 13, bot_a),
+    );
+}
+
+/// «Море»: ночное небо, луна с дорожкой на воде и бегущие волны.
+/// `dim` — сила затемнения фона (0 — без затемнения, 1 — как обычно).
+fn paint_backdrop_sea(p: &egui::Painter, rect: Rect, time: f32, dim: f32) {
+    let w = rect.width();
+    let h = rect.height();
+    let horizon = rect.top() + h * 0.44;
+    let sky = Rect::from_min_max(rect.min, egui::pos2(rect.right(), horizon));
+    let sea_bottom = rect.bottom();
+    // Небо: глубокая синева сверху к светлеющей полосе у горизонта.
+    paint_vgrad(
+        p,
+        sky,
+        Color32::from_rgb(7, 15, 33),
+        Color32::from_rgb(32, 60, 90),
+    );
+    // Море: от светлого у горизонта к почти чёрному внизу.
+    let sea = Rect::from_min_max(
+        egui::pos2(rect.left(), horizon),
+        egui::pos2(rect.right(), sea_bottom),
+    );
+    paint_vgrad(
+        p,
+        sea,
+        Color32::from_rgb(22, 56, 86),
+        Color32::from_rgb(5, 13, 27),
+    );
+    // Звёзды в небе (детерминированные, выше горизонта).
+    for i in 0..46u32 {
+        let seed = i * 7 + 17;
+        let x = rect.left() + w * hash01(seed);
+        let y = rect.top() + (horizon - rect.top()) * 0.9 * hash01(seed + 1);
+        let r = 0.6 + 0.9 * hash01(seed + 2);
+        let a = (42.0 + 96.0 * hash01(seed + 3)) as u8;
+        p.circle_filled(
+            egui::pos2(x, y),
+            r,
+            Color32::from_rgba_unmultiplied(226, 236, 250, a),
+        );
+    }
+    // Луна над горизонтом (над кругом спектра, левее текстовой колонки).
+    let moon = egui::pos2(rect.left() + w * 0.50, rect.top() + h * 0.10);
+    let mr = (h * 0.026).clamp(10.0, 20.0);
+    paint_radial_glow(
+        p,
+        moon,
+        h * 0.34,
+        Color32::from_rgba_unmultiplied(186, 212, 240, 46),
+        Color32::from_rgba_unmultiplied(186, 212, 240, 0),
+    );
+    p.circle_filled(
+        moon,
+        mr,
+        Color32::from_rgba_unmultiplied(236, 239, 226, 200),
+    );
+    p.circle_filled(
+        egui::pos2(moon.x - mr * 0.35, moon.y - mr * 0.30),
+        mr * 0.55,
+        Color32::from_rgba_unmultiplied(250, 250, 242, 90),
+    );
+    // Мягкое свечение у горизонта и тонкая линия.
+    paint_radial_glow(
+        p,
+        egui::pos2(rect.left() + w * 0.5, horizon),
+        w * 0.55,
+        Color32::from_rgba_unmultiplied(118, 168, 208, 38),
+        Color32::from_rgba_unmultiplied(118, 168, 208, 0),
+    );
+    p.line_segment(
+        [
+            egui::pos2(rect.left(), horizon),
+            egui::pos2(rect.right(), horizon),
+        ],
+        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(176, 208, 232, 58)),
+    );
+    // Лунная дорожка: светлые штрихи на воде под луной.
+    for i in 0..14u32 {
+        let t = (i as f32 + 0.5) / 14.0;
+        let y = horizon + (sea_bottom - horizon) * 0.92 * t.powf(1.35) + 4.0;
+        let half = w * (0.012 + 0.030 * t);
+        let cx = moon.x + (hash01(i * 11 + 3) - 0.5) * w * 0.024 * t;
+        let a = (68.0 * (1.0 - t * 0.66)) as u8;
+        let col = Color32::from_rgba_unmultiplied(214, 228, 244, a);
+        p.line_segment(
+            [egui::pos2(cx - half, y), egui::pos2(cx + half, y)],
+            Stroke::new(1.6 + 2.2 * t, col),
+        );
+    }
+    // Волны: слои синусоид — у горизонта мельче и гуще, внизу крупнее;
+    // фаза медленно бежит со временем.
+    let layers = 16usize;
+    let steps = 48usize;
+    for i in 0..layers {
+        let t = i as f32 / (layers - 1) as f32;
+        let y0 = horizon + (sea_bottom - horizon) * (0.03 + 0.92 * t.powf(1.45));
+        let amp = 1.2 + 7.0 * t;
+        let freq = 0.006 + 0.006 * hash01(i as u32 * 3 + 1) + 0.004 * t;
+        let speed = 0.25 + 0.55 * hash01(i as u32 * 5 + 2) + 0.35 * t;
+        let dir = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let phase = hash01(i as u32 * 7 + 4) * std::f32::consts::TAU + time * speed * dir;
+        let col = Color32::from_rgba_unmultiplied(148, 194, 226, (22.0 + 46.0 * t) as u8);
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let x = rect.left() + w * s as f32 / steps as f32;
+            let y = y0
+                + (x * freq + phase).sin() * amp
+                + (x * freq * 2.1 - phase * 0.7).sin() * amp * 0.35;
+            pts.push(egui::pos2(x, y));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(1.0 + 2.0 * t, col)));
+    }
+    // Затемнение для читаемости: сверху чуть, снизу плотнее.
+    let dim = dim.clamp(0.0, 1.0);
+    paint_vgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(6, 10, 18, (56.0 * dim) as u8),
+        Color32::from_rgba_unmultiplied(4, 8, 16, (186.0 * dim) as u8),
+    );
+    paint_hgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(6, 10, 18, (56.0 * dim) as u8),
+        Color32::from_rgba_unmultiplied(6, 10, 18, (26.0 * dim) as u8),
+    );
+}
+
+/// «Море (закат)»: тёплое небо, солнце у горизонта, дорожка на воде
+/// и бегущие волны. `dim` — сила затемнения фона (0..=1).
+fn paint_backdrop_sea_sunset(p: &egui::Painter, rect: Rect, time: f32, dim: f32) {
+    let w = rect.width();
+    let h = rect.height();
+    let dim = dim.clamp(0.0, 1.0);
+    let horizon = rect.top() + h * 0.42;
+    let sky = Rect::from_min_max(rect.min, egui::pos2(rect.right(), horizon));
+    let sea_bottom = rect.bottom();
+    let sun = egui::pos2(rect.left() + w * 0.52, horizon - h * 0.004);
+    let sr = (h * 0.036).clamp(14.0, 26.0);
+    // Небо на закате: тёмно-фиолетовое сверху к тёплому у горизонта.
+    paint_vgrad(
+        p,
+        sky,
+        Color32::from_rgb(26, 18, 54),
+        Color32::from_rgb(176, 84, 72),
+    );
+    // Море: тёплый отблеск у горизонта, глубокий синий внизу.
+    let sea = Rect::from_min_max(
+        egui::pos2(rect.left(), horizon),
+        egui::pos2(rect.right(), sea_bottom),
+    );
+    paint_vgrad(
+        p,
+        sea,
+        Color32::from_rgb(152, 82, 78),
+        Color32::from_rgb(12, 14, 34),
+    );
+    // Вечерние облака-полосы в небе.
+    for i in 0..5u32 {
+        let seed = i * 9 + 31;
+        let y = rect.top() + (horizon - rect.top()) * (0.22 + 0.14 * i as f32);
+        let xc = rect.left() + w * hash01(seed);
+        let half = w * (0.06 + 0.10 * hash01(seed + 1));
+        let a = (26.0 + 26.0 * hash01(seed + 2)) as u8;
+        p.line_segment(
+            [egui::pos2(xc - half, y), egui::pos2(xc + half, y)],
+            Stroke::new(
+                (3.0 + 5.0 * hash01(seed + 3)) as f32,
+                Color32::from_rgba_unmultiplied(48, 26, 54, a),
+            ),
+        );
+    }
+    // Тёплое зарево вокруг солнца (и над водой).
+    paint_radial_glow(
+        p,
+        sun,
+        h * 0.50,
+        Color32::from_rgba_unmultiplied(255, 168, 96, 86),
+        Color32::from_rgba_unmultiplied(255, 168, 96, 0),
+    );
+    paint_radial_glow(
+        p,
+        sun,
+        h * 0.19,
+        Color32::from_rgba_unmultiplied(255, 214, 150, 120),
+        Color32::from_rgba_unmultiplied(255, 214, 150, 0),
+    );
+    // Солнце, наполовину ушедшее за горизонт.
+    p.circle_filled(
+        sun,
+        sr,
+        Color32::from_rgba_unmultiplied(255, 226, 172, 235),
+    );
+    // Дорожка от солнца на воде.
+    for i in 0..14u32 {
+        let t = (i as f32 + 0.5) / 14.0;
+        let y = horizon + (sea_bottom - horizon) * 0.92 * t.powf(1.35) + 3.0;
+        let half = w * (0.012 + 0.034 * t);
+        let cx = sun.x + (hash01(i * 11 + 5) - 0.5) * w * 0.022 * t;
+        let a = (124.0 * (1.0 - t * 0.62)) as u8;
+        p.line_segment(
+            [egui::pos2(cx - half, y), egui::pos2(cx + half, y)],
+            Stroke::new(
+                1.6 + 2.2 * t,
+                Color32::from_rgba_unmultiplied(255, 198, 134, a),
+            ),
+        );
+    }
+    // Волны: сверху тёплые блики заката, ниже — холодный синий.
+    let layers = 16usize;
+    let steps = 48usize;
+    for i in 0..layers {
+        let t = i as f32 / (layers - 1) as f32;
+        let y0 = horizon + (sea_bottom - horizon) * (0.03 + 0.92 * t.powf(1.45));
+        let amp = 1.2 + 7.0 * t;
+        let freq = 0.006 + 0.006 * hash01(i as u32 * 3 + 1) + 0.004 * t;
+        let speed = 0.25 + 0.55 * hash01(i as u32 * 5 + 2) + 0.35 * t;
+        let dir = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let phase = hash01(i as u32 * 7 + 4) * std::f32::consts::TAU + time * speed * dir;
+        let warm = Color32::from_rgb(255, 172, 120);
+        let cool = Color32::from_rgb(112, 142, 188);
+        let base = mix_color(warm, cool, t);
+        let col = Color32::from_rgba_unmultiplied(
+            base.r(),
+            base.g(),
+            base.b(),
+            (30.0 + 40.0 * t) as u8,
+        );
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let x = rect.left() + w * s as f32 / steps as f32;
+            let y = y0
+                + (x * freq + phase).sin() * amp
+                + (x * freq * 2.1 - phase * 0.7).sin() * amp * 0.35;
+            pts.push(egui::pos2(x, y));
+        }
+        p.add(egui::Shape::line(pts, Stroke::new(1.0 + 2.0 * t, col)));
+    }
+    // Затемнение для читаемости (с учётом ползунка).
+    paint_vgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(12, 8, 22, (44.0 * dim) as u8),
+        Color32::from_rgba_unmultiplied(6, 8, 18, (176.0 * dim) as u8),
+    );
+    paint_hgrad(
+        p,
+        rect,
+        Color32::from_rgba_unmultiplied(12, 8, 22, (46.0 * dim) as u8),
+        Color32::from_rgba_unmultiplied(12, 8, 22, (20.0 * dim) as u8),
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Play,
@@ -10561,23 +11287,60 @@ fn pick_image_file() -> Option<String> {
 }
 
 /// Настройка фона для одной витрины: «Альбом» / «Исполнитель» /
-/// «Своё изображение» + выбор файла PNG/JPEG.
-fn backdrop_setting_ui(ui: &mut egui::Ui, label: &str, pref: &mut BackdropPref) -> bool {
+/// «Своё изображение» + тематические фоны этой витрины (`themes`),
+/// ползунок затемнения фона (`dim`, 0..=1) и выбор файла PNG/JPEG
+/// для «Своего изображения».
+fn backdrop_setting_ui(
+    ui: &mut egui::Ui,
+    label: &str,
+    pref: &mut BackdropPref,
+    themes: &[BackdropKind],
+    dim: &mut f32,
+) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(RichText::new(label).size(12.5).color(TXT));
-        for kind in BackdropKind::all() {
-            let hint = match kind {
-                BackdropKind::Cover => "Обложка альбома текущего трека",
-                BackdropKind::Artist => "Фото исполнителя текущего трека из Spotify",
-                BackdropKind::Custom => "Свой файл PNG или JPEG с компьютера",
-            };
+        let mut kinds: Vec<BackdropKind> = BackdropKind::all().to_vec();
+        for &theme in themes {
+            if !kinds.contains(&theme) {
+                kinds.push(theme);
+            }
+        }
+        // Если в settings.json вручную указан чужой тематический фон —
+        // всё равно показываем его выбранным, чтобы можно было переключить.
+        if pref.kind.is_theme() && !kinds.contains(&pref.kind) {
+            kinds.push(pref.kind);
+        }
+        for kind in kinds {
             changed |= ui
                 .radio_value(&mut pref.kind, kind, kind.label())
-                .on_hover_text(hint)
+                .on_hover_text(kind.hint())
                 .changed();
         }
+    });
+    // Затемнение фона: 0% — совсем без затемнения, 100% — как обычно.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = 190.0;
+            changed |= ui
+                .add(
+                    egui::Slider::new(dim, 0.0..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Затемнение фона"),
+                )
+                .on_hover_text(
+                    "Насколько затемнять фон, чтобы поверх него читался текст. \
+                     0% — фон без затемнения, 100% — как обычно.",
+                )
+                .changed();
+        });
+        ui.label(
+            RichText::new("0% — фон как есть, 100% — как обычно")
+                .size(11.0)
+                .color(MUT),
+        );
     });
     if pref.kind == BackdropKind::Custom {
         ui.horizontal(|ui| {
