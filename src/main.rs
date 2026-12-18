@@ -19,26 +19,186 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ---------- палитра ----------
-const BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x16);
-const SIDEBAR: Color32 = Color32::from_rgb(0x0b, 0x0d, 0x11);
-const CARD: Color32 = Color32::from_rgb(0x17, 0x1b, 0x22);
-const CARD_HOVER: Color32 = Color32::from_rgb(0x22, 0x28, 0x31);
-const TXT: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf5);
-const MUT: Color32 = Color32::from_rgb(0x93, 0x9d, 0xab);
-
+// Основной цвет интерфейса и производные от него поверхности хранятся в
+// атомиках: тема применяется сразу, без перезапуска.
+const MAIN_DEFAULT_HEX: &str = "#101216";
+/// На витринах («Винил», «Постер», «Волны») фон всегда тёмный — текст там светлый.
+const STAGE_TXT: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf5);
+const STAGE_MUT: Color32 = Color32::from_rgb(0x93, 0x9d, 0xab);
+static MAIN_RGB: AtomicU32 = AtomicU32::new(0x101216);
 /// Цвет акцента из настроек (по умолчанию — фирменный зелёный Spotify).
-/// Хранится в атомике, чтобы его можно было менять на лету без перезапуска.
 const ACCENT_DEFAULT_HEX: &str = "#1db954";
 static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x1db954);
 
-fn accent() -> Color32 {
-    let v = ACCENT_RGB.load(Ordering::Relaxed);
+fn rgb_from_atomic(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-fn accent_alpha(a: u8) -> Color32 {
-    let c = accent();
+fn rgb_to_hsl(c: Color32) -> (f32, f32, f32) {
+    let r = c.r() as f32 / 255.0;
+    let g = c.g() as f32 / 255.0;
+    let b = c.b() as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
+    let h = if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h.rem_euclid(360.0), s.min(1.0), l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Color32 {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let f = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(r), f(g), f(b))
+}
+
+/// Воспринимаемая яркость цвета: 0 — чёрный, 1 — белый.
+fn color_lum(c: Color32) -> f32 {
+    (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
+}
+
+fn main_base() -> Color32 {
+    rgb_from_atomic(MAIN_RGB.load(Ordering::Relaxed))
+}
+
+/// Светлый ли основной фон (тогда текст и полупрозрачные слои тёмные).
+fn main_is_light() -> bool {
+    color_lum(main_base()) > 0.46
+}
+
+/// Ступень палитры: сдвиг светлоты и множитель насыщенности от основного цвета.
+fn theme_shade(dl: f32, sat_mul: f32) -> Color32 {
+    let (h, s, l) = rgb_to_hsl(main_base());
+    hsl_to_rgb(h, s * sat_mul, l + dl)
+}
+
+fn bg() -> Color32 {
+    main_base()
+}
+fn sidebar() -> Color32 {
+    theme_shade(-0.020, 1.35)
+}
+fn menu_panel() -> Color32 {
+    theme_shade(0.017, 1.10)
+}
+fn card() -> Color32 {
+    theme_shade(0.037, 1.15)
+}
+fn card_hover() -> Color32 {
+    theme_shade(0.089, 1.15)
+}
+fn row_hover() -> Color32 {
+    theme_shade(0.026, 1.15)
+}
+fn extreme() -> Color32 {
+    theme_shade(0.057, 1.15)
+}
+fn stroke_col() -> Color32 {
+    theme_shade(0.098, 1.05)
+}
+fn txt() -> Color32 {
+    if main_is_light() {
+        Color32::from_rgb(0x12, 0x15, 0x1a)
+    } else {
+        Color32::from_rgb(0xee, 0xf1, 0xf5)
+    }
+}
+fn muted() -> Color32 {
+    if main_is_light() {
+        // На светлой теме — приглушение основного текста к фону, а не
+        // фиксированный серый: на средне-серых пользовательских цветах он
+        // оказывался бы слишком бледным.
+        mix_color(txt(), bg(), 0.34)
+    } else {
+        Color32::from_rgb(0x93, 0x9d, 0xab)
+    }
+}
+fn faint() -> Color32 {
+    mix_color(muted(), bg(), 0.45)
+}
+
+/// Цвет ошибок: на светлой теме темнее, чтобы оставаться читаемым.
+fn danger_col() -> Color32 {
+    if main_is_light() {
+        Color32::from_rgb(0xb3, 0x26, 0x1e)
+    } else {
+        Color32::from_rgb(0xff, 0x6e, 0x6e)
+    }
+}
+
+/// Цвет предупреждений (например, нераспознанный HEX-код в настройках).
+fn warn_col() -> Color32 {
+    if main_is_light() {
+        Color32::from_rgb(0xa8, 0x4b, 0x00)
+    } else {
+        Color32::from_rgb(0xe6, 0x8a, 0x6a)
+    }
+}
+/// Полупрозрачный нейтральный слой: светлый на тёмной теме, тёмный на светлой.
+fn overlay_alpha(a: u8) -> Color32 {
+    if main_is_light() {
+        Color32::from_rgba_unmultiplied(0, 0, 0, a)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, a)
+    }
+}
+fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn accent() -> Color32 {
+    rgb_from_atomic(ACCENT_RGB.load(Ordering::Relaxed))
+}
+
+fn accent_alpha(a: u8) -> Color32 {
+    with_alpha(accent(), a)
+}
+
+/// Акцент чуть светлее — для подсветки при наведении.
+fn accent_light() -> Color32 {
+    mix_color(accent(), Color32::from_rgb(255, 255, 255), 0.16)
+}
+
+/// Акцент чуть темнее — для неактивных элементов (например, сыгранной части).
+fn accent_dim() -> Color32 {
+    mix_color(accent(), bg(), 0.24)
+}
+
+/// Цвет текста и значков поверх акцентной заливки.
+fn on_accent() -> Color32 {
+    if color_lum(accent()) > 0.34 {
+        Color32::from_rgb(0x0a, 0x0c, 0x0f)
+    } else {
+        Color32::from_rgb(0xf4, 0xf6, 0xf9)
+    }
 }
 
 fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
@@ -77,6 +237,18 @@ fn set_accent(hex: &str) -> bool {
     true
 }
 
+/// Применить основной цвет из HEX-строки. Возвращает `false`, если строка не цвет.
+fn set_main(hex: &str) -> bool {
+    let Some([r, g, b]) = parse_hex_color(hex) else {
+        return false;
+    };
+    MAIN_RGB.store(
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+        Ordering::Relaxed,
+    );
+    true
+}
+
 fn color_hex(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
@@ -93,8 +265,17 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.16",
+        "0.1.17",
         "сейчас",
+        &[
+            "В настройках, в категории «Оформление», появился блок «Основной цвет»: от выбранного оттенка зависят фон окна, панели, карточки, поля, рамки и цвет текста. Доступны восемь готовых тёмных тем, палитра и HEX-код — цвет применяется сразу, без перезапуска, и сохраняется в настройках.",
+            "Для светлых основных цветов интерфейс переключается на тёмный текст, а подсказки, ошибки и предупреждения подбирают контрастный оттенок; витрины «Винил», «Постер» и «Волны» остаются с тёмным фоном и светлым текстом.",
+            "Надписи на акцентных кнопках, выделенный текст и переключатели теперь подстраиваются под яркость акцента: на светлых акцентах текст становится тёмным.",
+        ],
+    ),
+    (
+        "0.1.16",
+        "ранее",
         &[
             "Очередь в правой панели теперь можно перетаскивать: тяни строку вверх или вниз, и порядок треков меняется на ходу. Перестановка сохраняется, пока играет текущий список.",
             "В меню трека по правому клику появился пункт «Играть следующим» — трек встаёт в начало очереди и запускается сразу после текущего. «Добавить в очередь» по-прежнему ставит трек в конец.",
@@ -638,6 +819,8 @@ struct Settings {
     logo_scale: f32,
     nav_liked_scale: f32,
     nav_settings_scale: f32,
+    /// Основной цвет интерфейса (фон) в HEX (`#rrggbb`).
+    main_color: String,
     /// Цвет акцента интерфейса в HEX (`#rrggbb`).
     accent_color: String,
     /// Discord Rich Presence: показывать в Discord, что слушаешь трек.
@@ -696,6 +879,7 @@ impl Default for Settings {
             logo_scale: 1.0,
             nav_liked_scale: 1.0,
             nav_settings_scale: 1.0,
+            main_color: MAIN_DEFAULT_HEX.to_string(),
             accent_color: ACCENT_DEFAULT_HEX.to_string(),
             discord_rpc: false,
             discord_client_id: String::new(),
@@ -870,7 +1054,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, arrow: bool) -> bool {
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), CARD_HOVER);
+            .rect_filled(rect, CornerRadius::same(7), card_hover());
     }
     let p = ui.painter();
     if !icon.is_empty() {
@@ -879,7 +1063,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, arrow: bool) -> bool {
             Align2::CENTER_CENTER,
             icon,
             FontId::proportional(12.5),
-            if resp.hovered() { TXT } else { MUT },
+            if resp.hovered() { txt() } else { muted() },
         );
     }
     let tx = rect.left() + if icon.is_empty() { 14.0 } else { 32.0 };
@@ -892,7 +1076,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, arrow: bool) -> bool {
         Align2::LEFT_CENTER,
         text,
         FontId::proportional(12.8),
-        TXT,
+        txt(),
     );
     if arrow {
         p.text(
@@ -900,7 +1084,7 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, arrow: bool) -> bool {
             Align2::CENTER_CENTER,
             "›",
             FontId::proportional(15.0),
-            MUT,
+            muted(),
         );
     }
     resp.clicked()
@@ -910,16 +1094,75 @@ fn menu_sep(ui: &mut egui::Ui) {
     ui.add_space(3.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(0), Color32::from_rgb(0x25, 0x2b, 0x33));
+        .rect_filled(rect, CornerRadius::same(0), stroke_col());
     ui.add_space(3.0);
+}
+
+/// Палитра из готовых цветов + выбор своего (палитра или HEX-поле).
+fn color_picker(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    presets: &[(&str, &str)],
+    default_rgb: [u8; 3],
+    hint: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for (name, hex) in presets {
+            let col = parse_hex_color(hex)
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                .unwrap_or(txt());
+            let active = value.trim().eq_ignore_ascii_case(hex);
+            let b = egui::Button::new("")
+                .fill(col)
+                .corner_radius(7)
+                .stroke(Stroke::new(
+                    if active { 2.0_f32 } else { 1.0_f32 },
+                    if active { txt() } else { overlay_alpha(36) },
+                ))
+                .min_size(Vec2::new(34.0, 24.0));
+            if ui.add(b).on_hover_text(*name).clicked() {
+                *value = hex.to_string();
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Свой цвет:").size(12.5).color(txt()));
+        let mut rgb = parse_hex_color(value).unwrap_or(default_rgb);
+        if ui
+            .color_edit_button_srgb(&mut rgb)
+            .on_hover_text("Палитра")
+            .changed()
+        {
+            *value = color_hex(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            changed = true;
+        }
+        if ui
+            .add(
+                egui::TextEdit::singleline(value)
+                    .desired_width(96.0)
+                    .font(FontId::monospace(12.5))
+                    .text_color(txt())
+                    .hint_text(hint),
+            )
+            .on_hover_text("HEX-код вида #rrggbb")
+            .changed()
+        {
+            changed = true;
+        }
+    });
+    changed
 }
 
 /// Кнопка обновления: акцентная (главное действие) или обычная.
 fn upd_button(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
     let (fill, col) = if primary {
-        (accent(), Color32::from_rgb(0x0a, 0x0c, 0x0f))
+        (accent(), on_accent())
     } else {
-        (CARD, TXT)
+        (card(), txt())
     };
     ui.add(
         egui::Button::new(RichText::new(text).size(12.5).strong().color(col))
@@ -1174,6 +1417,9 @@ struct App {
     discord_sig: String,
     /// Прогресс плавного перехода между витринами (0 — начало, 1 — конец).
     stage_anim: f32,
+    /// Последняя применённая пара (основной цвет, акцент) — чтобы перекрашивать
+    /// стандартные виджеты egui при смене темы.
+    theme_sig: (u32, u32),
 }
 
 impl App {
@@ -1327,9 +1573,16 @@ impl App {
             discord_tx: discord::start(),
             discord_sig: String::new(),
             stage_anim: 1.0,
+            theme_sig: (0, 0),
         };
-        // Цвет акцента из настроек применяем до первого кадра.
+        // Основной цвет и акцент из настроек применяем до первого кадра.
+        set_main(&app.settings.main_color);
         set_accent(&app.settings.accent_color);
+        app.theme_sig = (
+            MAIN_RGB.load(Ordering::Relaxed),
+            ACCENT_RGB.load(Ordering::Relaxed),
+        );
+        style(&cc.egui_ctx);
         // Панели сразу в том состоянии, в котором их просят настройки.
         app.side_open = !app.settings.hide_side_panels;
         app.top_open = !app.settings.hide_side_panels;
@@ -2775,7 +3028,7 @@ impl App {
     // ================= экран входа =================
     fn login_ui(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(bg()))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.20);
@@ -2786,20 +3039,20 @@ impl App {
                         RichText::new("spotylite")
                             .size(44.0)
                             .strong()
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Нативный клиент Spotify · Rust + Spotify Soloist")
                             .size(15.0)
-                            .color(MUT),
+                            .color(muted()),
                     );
                     ui.add_space(34.0);
                     let btn = egui::Button::new(
                         RichText::new("  Войти через Spotify  ")
                             .size(17.0)
                             .strong()
-                            .color(Color32::BLACK),
+                            .color(on_accent()),
                     )
                     .fill(accent())
                     .min_size(Vec2::new(280.0, 48.0));
@@ -2818,11 +3071,11 @@ impl App {
                             oauth::REDIRECT
                         ))
                         .size(12.0)
-                        .color(MUT),
+                        .color(muted()),
                     );
                     if let Some(e) = &self.err {
                         ui.add_space(22.0);
-                        ui.label(RichText::new(e).size(13.0).color(Color32::from_rgb(255, 110, 110)));
+                        ui.label(RichText::new(e).size(13.0).color(danger_col()));
                     }
                 });
             });
@@ -2830,7 +3083,7 @@ impl App {
 
     fn logging_ui(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(bg()))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.3);
@@ -2839,17 +3092,17 @@ impl App {
                     ui.label(
                         RichText::new("Ждём подтверждения в браузере…")
                             .size(18.0)
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("Разреши доступ к аккаунту — окно откроется само")
                             .size(13.0)
-                            .color(MUT),
+                            .color(muted()),
                     );
                     if let Some(e) = &self.err {
                         ui.add_space(20.0);
-                        ui.label(RichText::new(e).size(13.0).color(Color32::from_rgb(255, 110, 110)));
+                        ui.label(RichText::new(e).size(13.0).color(danger_col()));
                         ui.add_space(12.0);
                         if ui.button("Попробовать снова").clicked() {
                             self.err = None;
@@ -2863,11 +3116,11 @@ impl App {
     /// Первый запуск звука: нужен ключ Spotify Soloist с сайта разработчика.
     fn soloist_key_ui(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG))
+            .frame(egui::Frame::NONE.fill(bg()))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.14);
-                    ui.label(RichText::new("Включим звук").size(34.0).strong().color(TXT));
+                    ui.label(RichText::new("Включим звук").size(34.0).strong().color(txt()));
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(
@@ -2875,20 +3128,20 @@ impl App {
                              Звук теперь идёт через официальный Spotify Soloist — это один раз.",
                         )
                         .size(15.0)
-                        .color(MUT),
+                        .color(muted()),
                     );
                     ui.add_space(24.0);
                     ui.label(
                         RichText::new("1. Открой страницу и создай ключ (нужен Spotify Premium)")
                             .size(14.0)
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(8.0);
                     let b = egui::Button::new(
                         RichText::new("  Открыть страницу ключа  ")
                             .size(14.5)
                             .strong()
-                            .color(Color32::BLACK),
+                            .color(on_accent()),
                     )
                     .fill(accent())
                     .min_size(Vec2::new(260.0, 40.0));
@@ -2899,7 +3152,7 @@ impl App {
                     ui.label(
                         RichText::new("2. Скопируй ключ и вставь его сюда")
                             .size(14.0)
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(8.0);
                     let resp = ui.add_sized(
@@ -2914,7 +3167,7 @@ impl App {
                         RichText::new("  Сохранить и включить  ")
                             .size(15.5)
                             .strong()
-                            .color(Color32::BLACK),
+                            .color(on_accent()),
                     )
                     .fill(accent())
                     .min_size(Vec2::new(260.0, 44.0));
@@ -2937,7 +3190,7 @@ impl App {
                         ui.label(
                             RichText::new(e)
                                 .size(13.0)
-                                .color(Color32::from_rgb(255, 110, 110)),
+                                .color(danger_col()),
                         );
                     }
                     ui.add_space(18.0);
@@ -2946,7 +3199,7 @@ impl App {
                             "Ключ хранится только на этом компьютере и никуда не отправляется.",
                         )
                         .size(11.5)
-                        .color(MUT),
+                        .color(muted()),
                     );
                 });
             });
@@ -3011,7 +3264,7 @@ impl App {
             let h = self.bar_h;
             egui::TopBottomPanel::bottom("player")
                 .exact_height(h)
-                .frame(egui::Frame::NONE.fill(SIDEBAR))
+                .frame(egui::Frame::NONE.fill(sidebar()))
                 .show(ctx, |ui| {
                     // Содержимое всегда раскладываем в полную высоту 110 —
                     // при анимации панель просто уезжает за нижний край.
@@ -3119,7 +3372,7 @@ impl App {
                 && self.side_w_anim >= 96.0;
             let mut panel = egui::SidePanel::left("side").frame(
                 egui::Frame::NONE
-                    .fill(SIDEBAR)
+                    .fill(sidebar())
                     .inner_margin(egui::Margin::symmetric(margin_x, 14)),
             );
             if fully_shown {
@@ -3149,7 +3402,7 @@ impl App {
         if self.top_h_anim > 1.0 {
             egui::TopBottomPanel::top("top")
                 .exact_height(self.top_h_anim)
-                .frame(egui::Frame::NONE.fill(SIDEBAR))
+                .frame(egui::Frame::NONE.fill(sidebar()))
                 .show(ctx, |ui| {
                     let panel = ui.max_rect();
                     let full = Rect::from_min_size(
@@ -3204,14 +3457,14 @@ impl App {
                 .resizable(false)
                 .frame(
                     egui::Frame::NONE
-                        .fill(SIDEBAR)
+                        .fill(sidebar())
                         .inner_margin(egui::Margin::symmetric(14, 14)),
                 )
                 .show(ctx, |ui| self.side_panel(ui));
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG).inner_margin(egui::Margin::symmetric(24, 14)))
+            .frame(egui::Frame::NONE.fill(bg()).inner_margin(egui::Margin::symmetric(24, 14)))
             .show(ctx, |ui| self.content(ui));
 
         if self.dev_open {
@@ -3487,7 +3740,7 @@ impl App {
                 egui::CentralPanel::default()
                     .frame(
                         egui::Frame::NONE
-                            .fill(Color32::from_rgb(0x0b, 0x0d, 0x10)),
+                            .fill(sidebar()),
                     )
                     .show(ctx, |ui| {
                         // ui.max_rect() — всё окно, включая самые края: по ним
@@ -3644,7 +3897,7 @@ impl App {
                                     ui.painter().rect_filled(
                                         cover_rect,
                                         CornerRadius::same(8),
-                                        CARD_HOVER,
+                                        card_hover(),
                                     );
                                 }
                             }
@@ -3701,7 +3954,7 @@ impl App {
                                                     RichText::new(title)
                                                         .size(13.0)
                                                         .strong()
-                                                        .color(TXT),
+                                                        .color(txt()),
                                                 )
                                                 .truncate(),
                                             );
@@ -3710,7 +3963,7 @@ impl App {
                                     ui.add_space(4.0);
                                     let x = ui.add(
                                         egui::Button::new(
-                                            RichText::new("✕").size(12.0).color(MUT),
+                                            RichText::new("✕").size(12.0).color(muted()),
                                         )
                                         .frame(false),
                                     );
@@ -3733,7 +3986,7 @@ impl App {
                                     ui.add_space(2.0);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(line).size(11.5).color(MUT),
+                                            RichText::new(line).size(11.5).color(muted()),
                                         )
                                         .truncate(),
                                     );
@@ -3839,16 +4092,16 @@ impl App {
                                         let dj = egui::Button::new(
                                             RichText::new("DJ").size(11.5).strong().color(
                                                 if self.dj {
-                                                    Color32::from_rgb(0x07, 0x0a, 0x0d)
+                                                    on_accent()
                                                 } else {
-                                                    MUT
+                                                    muted()
                                                 },
                                             ),
                                         )
                                         .fill(if self.dj {
                                             accent()
                                         } else {
-                                            Color32::from_rgb(0x16, 0x1a, 0x20)
+                                            card()
                                         })
                                         .corner_radius(11)
                                         .min_size(Vec2::new(34.0, 22.0));
@@ -3928,9 +4181,9 @@ impl App {
         let cur = fmt_time(played.min(dur));
         let total = fmt_time(dur);
         let font = FontId::proportional(9.5);
-        let tw = |txt: &str| {
+        let tw = |label: &str| {
             ui.fonts(|f| {
-                f.layout_no_wrap(txt.to_owned(), font.clone(), MUT)
+                f.layout_no_wrap(label.to_owned(), font.clone(), muted())
                     .size()
                     .x
             })
@@ -3962,7 +4215,7 @@ impl App {
         p.rect_filled(
             line,
             CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+            overlay_alpha(46),
         );
         if frac > 0.0 {
             let fw = (line.width() * frac).max(3.0);
@@ -3971,20 +4224,20 @@ impl App {
         }
         let kx = line.left() + line.width() * frac;
         let kr = if resp.hovered() || self.seeking { 4.5 } else { 3.0 };
-        p.circle_filled(egui::pos2(kx, rect.center().y), kr, TXT);
+        p.circle_filled(egui::pos2(kx, rect.center().y), kr, txt());
         p.text(
             egui::pos2(rect.left(), rect.center().y),
             Align2::LEFT_CENTER,
             &cur,
             font.clone(),
-            if self.seeking { accent() } else { MUT },
+            if self.seeking { accent() } else { muted() },
         );
         p.text(
             egui::pos2(rect.right(), rect.center().y),
             Align2::RIGHT_CENTER,
             &total,
             font,
-            MUT,
+            muted(),
         );
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -4004,7 +4257,7 @@ impl App {
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(mix_color(BG, accent(), 0.14))
+                    .fill(mix_color(bg(), accent(), 0.14))
                     .stroke(Stroke::new(1.0_f32, accent_alpha(120)))
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(12, 8))
@@ -4045,8 +4298,8 @@ impl App {
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-28.0, 68.0))
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .fill(menu_panel())
+                    .stroke(Stroke::new(1.0_f32, stroke_col()))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
@@ -4057,7 +4310,7 @@ impl App {
                                 RichText::new("Новые релизы")
                                     .size(12.5)
                                     .strong()
-                                    .color(TXT),
+                                    .color(txt()),
                             );
                             if loading {
                                 ui.add(egui::Spinner::new().size(11.0));
@@ -4066,7 +4319,7 @@ impl App {
                         ui.label(
                             RichText::new("Свежие альбомы и синглы")
                                 .size(10.5)
-                                .color(MUT),
+                                .color(muted()),
                         );
                         ui.add_space(6.0);
                         if items.is_empty() {
@@ -4077,7 +4330,7 @@ impl App {
                                     "Пока ничего нового: загляни позже."
                                 })
                                 .size(12.0)
-                                .color(MUT),
+                                .color(muted()),
                             );
                             return;
                         }
@@ -4100,7 +4353,7 @@ impl App {
                                         ui.painter().rect_filled(
                                             rect,
                                             CornerRadius::same(7),
-                                            CARD_HOVER,
+                                            card_hover(),
                                         );
                                     }
                                     let img = Rect::from_min_size(
@@ -4121,7 +4374,7 @@ impl App {
                                             ui.painter().rect_filled(
                                                 img,
                                                 CornerRadius::same(5),
-                                                CARD,
+                                                card(),
                                             );
                                         }
                                     }
@@ -4135,7 +4388,7 @@ impl App {
                                         Align2::LEFT_CENTER,
                                         &r.name,
                                         FontId::proportional(13.0),
-                                        TXT,
+                                        txt(),
                                     );
                                     let mut sub: Vec<String> = Vec::new();
                                     let who = if r.artists.trim().is_empty() {
@@ -4160,7 +4413,7 @@ impl App {
                                         Align2::LEFT_CENTER,
                                         sub.join(" • "),
                                         FontId::proportional(10.8),
-                                        MUT,
+                                        muted(),
                                     );
                                     if resp.clicked() {
                                         open_release = Some(r.clone());
@@ -4246,8 +4499,8 @@ impl App {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .fill(menu_panel())
+                    .stroke(Stroke::new(1.0_f32, stroke_col()))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::symmetric(6, 6))
                     .show(ui, |ui| {
@@ -4342,8 +4595,8 @@ impl App {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .fill(menu_panel())
+                    .stroke(Stroke::new(1.0_f32, stroke_col()))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::symmetric(6, 6))
                     .show(ui, |ui| {
@@ -4360,7 +4613,7 @@ impl App {
                                 ui.painter().rect_filled(
                                     hrect,
                                     CornerRadius::same(7),
-                                    CARD_HOVER,
+                                    card_hover(),
                                 );
                             }
                             ui.painter().text(
@@ -4368,14 +4621,14 @@ impl App {
                                 Align2::LEFT_CENTER,
                                 "‹  Назад",
                                 FontId::proportional(12.8),
-                                TXT,
+                                txt(),
                             );
                             ui.painter().text(
                                 egui::pos2(hrect.right() - 10.0, hrect.center().y),
                                 Align2::RIGHT_CENTER,
                                 "В плейлист",
                                 FontId::proportional(11.0),
-                                MUT,
+                                muted(),
                             );
                             if hresp.clicked() {
                                 act = Some(Act::Back);
@@ -4386,7 +4639,7 @@ impl App {
                                 ui.label(
                                     RichText::new("Плейлистов пока нет")
                                         .size(12.0)
-                                        .color(MUT),
+                                        .color(muted()),
                                 );
                                 ui.add_space(4.0);
                             } else {
@@ -4527,9 +4780,9 @@ impl App {
             if !self.history.is_empty() {
                 let back_sz = 34.0 * back_scale;
                 let back = egui::Button::new(
-                    RichText::new("←").size(16.0 * back_scale).color(TXT),
+                    RichText::new("←").size(16.0 * back_scale).color(txt()),
                 )
-                .fill(CARD)
+                .fill(card())
                 .corner_radius(8)
                 .min_size(Vec2::splat(back_sz));
                 if ui
@@ -4650,7 +4903,7 @@ impl App {
                     );
                     ui.add_space(10.0);
                 }
-                ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
+                ui.label(RichText::new(&self.profile.name).size(13.0).color(muted()));
                 ui.add_space(6.0);
                 // Обновление: компактная кнопка в верхней панели, ведёт в настройки.
                 match &self.upd_state {
@@ -4745,7 +4998,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 "spotylite",
                 FontId::proportional(19.0 * logo_scale),
-                if logo.hovered() { TXT } else { accent() },
+                if logo.hovered() { txt() } else { accent() },
             );
         }
         if logo
@@ -4771,11 +5024,11 @@ impl App {
             );
             let p = ui.painter();
             if active {
-                p.rect_filled(rect, CornerRadius::same(8), CARD);
+                p.rect_filled(rect, CornerRadius::same(8), card());
             } else if resp.hovered() {
-                p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x13, 0x16, 0x1c));
+                p.rect_filled(rect, CornerRadius::same(8), row_hover());
             }
-            let col = if active { TXT } else { MUT };
+            let col = if active { txt() } else { muted() };
             if compact {
                 p.text(
                     rect.center(),
@@ -4834,8 +5087,8 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 10.0;
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("+").size(15.0).color(TXT))
-                                .fill(CARD)
+                            egui::Button::new(RichText::new("+").size(15.0).color(txt()))
+                                .fill(card())
                                 .corner_radius(8)
                                 .min_size(Vec2::new(28.0, 24.0)),
                         )
@@ -4859,7 +5112,7 @@ impl App {
                 }
 
                 if show_favs && !favorites.is_empty() {
-                    ui.label(RichText::new("ИЗБРАННОЕ").size(11.0).strong().color(MUT));
+                    ui.label(RichText::new("ИЗБРАННОЕ").size(11.0).strong().color(muted()));
                     ui.add_space(6.0);
                     for pl in &favorites {
                         let active = matches!(&self.view, View::Playlist(id, _) if *id == pl.id);
@@ -4874,12 +5127,12 @@ impl App {
                     ui.add_space(16.0);
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("ПЛЕЙЛИСТЫ").size(11.0).strong().color(MUT));
+                    ui.label(RichText::new("ПЛЕЙЛИСТЫ").size(11.0).strong().color(muted()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("+").size(14.0).color(TXT))
-                                    .fill(CARD)
+                                egui::Button::new(RichText::new("+").size(14.0).color(txt()))
+                                    .fill(card())
                                     .corner_radius(6)
                                     .min_size(Vec2::new(22.0, 20.0)),
                             )
@@ -4892,7 +5145,7 @@ impl App {
                 });
                 ui.add_space(6.0);
                 if playlists.is_empty() {
-                    ui.label(RichText::new("Пока пусто").size(12.0).color(MUT));
+                    ui.label(RichText::new("Пока пусто").size(12.0).color(muted()));
                 }
                 for pl in &playlists {
                     let active = matches!(&self.view, View::Playlist(id, _) if *id == pl.id);
@@ -4981,14 +5234,14 @@ impl App {
                     p.image(tex, img, uv_full(), Color32::WHITE);
                 }
                 None => {
-                    p.rect_filled(img, CornerRadius::same(radius as u8), CARD_HOVER);
+                    p.rect_filled(img, CornerRadius::same(radius as u8), card_hover());
                     let letter: String = pl.name.chars().take(1).collect();
                     p.text(
                         img.center(),
                         Align2::CENTER_CENTER,
                         letter,
                         FontId::proportional((sz * 0.42).clamp(6.0, 30.0)),
-                        MUT,
+                        muted(),
                     );
                 }
             }
@@ -5003,7 +5256,7 @@ impl App {
                 p.rect_stroke(
                     img,
                     CornerRadius::same(radius as u8),
-                    Stroke::new(1.0_f32, MUT),
+                    Stroke::new(1.0_f32, muted()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -5013,11 +5266,11 @@ impl App {
                 let star_col = if pinned {
                     accent()
                 } else if s.hovered() {
-                    TXT
+                    txt()
                 } else {
-                    Color32::from_rgb(0xc9, 0xcd, 0xd4)
+                    txt()
                 };
-                p.circle_filled(sp, sr, Color32::from_rgba_unmultiplied(0x0b, 0x0d, 0x11, 205));
+                p.circle_filled(sp, sr, with_alpha(sidebar(), 205));
                 p.text(
                     sp,
                     Align2::CENTER_CENTER,
@@ -5053,7 +5306,7 @@ impl App {
             // Пока строку тянут, подсветка остаётся включённой.
             let dragging = self.dragging.as_deref() == Some(pl.id.as_str());
             if active || resp.hovered() || dragging {
-                p.rect_filled(rect, CornerRadius::same(6), CARD);
+                p.rect_filled(rect, CornerRadius::same(6), card());
             }
             if dragging {
                 p.rect_stroke(
@@ -5075,7 +5328,7 @@ impl App {
                 .map(|t| t.id());
             match tex_id {
                 Some(tex) => p.image(tex, icon, uv_full(), Color32::WHITE),
-                None => p.rect_filled(icon, CornerRadius::same(4), CARD_HOVER),
+                None => p.rect_filled(icon, CornerRadius::same(4), card_hover()),
             };
             let tp = p.with_clip_rect(Rect::from_min_max(
                 egui::pos2(icon.right() + 8.0, rect.top()),
@@ -5086,11 +5339,11 @@ impl App {
                 Align2::LEFT_CENTER,
                 &pl.name,
                 FontId::proportional(13.5),
-                if active { TXT } else { MUT },
+                if active { txt() } else { muted() },
             );
             // Звёздочка видна всегда: серая — добавить, зелёная — убрать.
             if sresp.hovered() && !pinned {
-                p.circle_filled(star.center(), 11.0, CARD_HOVER);
+                p.circle_filled(star.center(), 11.0, card_hover());
             }
             p.text(
                 star.center(),
@@ -5100,9 +5353,9 @@ impl App {
                 if pinned {
                     accent()
                 } else if sresp.hovered() {
-                    TXT
+                    txt()
                 } else {
-                    MUT
+                    muted()
                 },
             );
             self.drag_row(&resp, &pl.id);
@@ -5199,11 +5452,11 @@ impl App {
         };
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(26.0).strong().color(TXT));
+            ui.label(RichText::new(title).size(26.0).strong().color(txt()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.tracks.is_empty() && !matches!(self.view, View::Home) {
                     let b = egui::Button::new(
-                        RichText::new("▶  Играть всё").size(13.0).strong().color(Color32::BLACK),
+                        RichText::new("▶  Играть всё").size(13.0).strong().color(on_accent()),
                     )
                     .fill(accent())
                     .min_size(Vec2::new(130.0, 32.0));
@@ -5215,7 +5468,7 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(subtitle).size(12.5).color(MUT));
+            ui.label(RichText::new(subtitle).size(12.5).color(muted()));
             if !matches!(self.view, View::Home) && self.tracks.len() > 1 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -5223,9 +5476,9 @@ impl App {
                             egui::Button::new(
                                 RichText::new(if self.sort_desc { "↓" } else { "↑" })
                                     .size(13.0)
-                                    .color(TXT),
+                                    .color(txt()),
                             )
-                            .fill(CARD)
+                            .fill(card())
                             .corner_radius(6)
                             .min_size(Vec2::new(26.0, 22.0)),
                         )
@@ -5244,7 +5497,7 @@ impl App {
                     }
                     ui.add_space(4.0);
                     egui::ComboBox::from_id_salt("sort_mode")
-                        .selected_text(RichText::new(self.sort.label()).size(12.5).color(TXT))
+                        .selected_text(RichText::new(self.sort.label()).size(12.5).color(txt()))
                         .width(128.0)
                         .show_ui(ui, |ui| {
                             for m in SortMode::all() {
@@ -5256,7 +5509,7 @@ impl App {
                             }
                         });
                     ui.add_space(2.0);
-                    ui.label(RichText::new("Сортировка:").size(12.0).color(MUT))
+                    ui.label(RichText::new("Сортировка:").size(12.0).color(muted()))
                         .on_hover_text("Порядок списка; на воспроизведение влияет сразу");
                 });
             }
@@ -5289,7 +5542,7 @@ impl App {
                     ui.label(
                         RichText::new(format!("{n} из {}", self.tracks.len()))
                             .size(11.5)
-                            .color(MUT),
+                            .color(muted()),
                     );
                 }
             });
@@ -5315,7 +5568,7 @@ impl App {
                 } else {
                     "Пока пусто"
                 };
-                ui.label(RichText::new(msg).size(15.0).color(MUT));
+                ui.label(RichText::new(msg).size(15.0).color(muted()));
             });
             return;
         }
@@ -5357,7 +5610,7 @@ impl App {
                 egui::Label::new(
                     RichText::new(format!("⚠ {e}"))
                         .size(12.5)
-                        .color(Color32::from_rgb(255, 120, 110)),
+                        .color(danger_col()),
                 )
                 .truncate()
                 .selectable(false),
@@ -5419,7 +5672,7 @@ impl App {
                 ui.label(
                     RichText::new(format!("Загружаем «{name}»…"))
                         .size(14.0)
-                        .color(MUT),
+                        .color(muted()),
                 );
             });
             return;
@@ -5452,7 +5705,7 @@ impl App {
                             ui.painter().rect_filled(
                                 img_rect,
                                 CornerRadius::same(10),
-                                CARD_HOVER,
+                                card_hover(),
                             );
                             let letter: String = info.name.chars().take(1).collect();
                             ui.painter().text(
@@ -5460,7 +5713,7 @@ impl App {
                                 Align2::CENTER_CENTER,
                                 letter,
                                 FontId::proportional(56.0),
-                                MUT,
+                                muted(),
                             );
                         }
                     };
@@ -5471,21 +5724,21 @@ impl App {
                             RichText::new("ИСПОЛНИТЕЛЬ")
                                 .size(11.0)
                                 .strong()
-                                .color(MUT),
+                                .color(muted()),
                         );
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(&info.name)
                                 .size(32.0)
                                 .strong()
-                                .color(TXT),
+                                .color(txt()),
                         );
                         ui.add_space(4.0);
                         if info.followers > 0 {
                             ui.label(
                                 RichText::new(listeners_text(info.followers))
                                     .size(12.5)
-                                    .color(MUT),
+                                    .color(muted()),
                             );
                         }
                         if !info.genres.is_empty() {
@@ -5503,7 +5756,7 @@ impl App {
                             ui.label(
                                 RichText::new(genres.join(" · "))
                                     .size(12.0)
-                                    .color(MUT),
+                                    .color(muted()),
                             );
                         }
                         ui.add_space(12.0);
@@ -5514,7 +5767,7 @@ impl App {
                                     RichText::new("▶  Играть")
                                         .size(13.0)
                                         .strong()
-                                        .color(Color32::BLACK),
+                                        .color(on_accent()),
                                 )
                                 .fill(accent())
                                 .corner_radius(16)
@@ -5533,13 +5786,13 @@ impl App {
                                 let fb = egui::Button::new(
                                     RichText::new(label)
                                         .size(12.5)
-                                        .color(if info.following { MUT } else { TXT }),
+                                        .color(if info.following { muted() } else { txt() }),
                                 )
-                                .fill(CARD)
+                                .fill(card())
                                 .stroke(Stroke::new(
                                     1.0,
                                     if info.following {
-                                        CARD_HOVER
+                                        card_hover()
                                     } else {
                                         accent()
                                     },
@@ -5591,7 +5844,7 @@ impl App {
                     } else {
                         "В твоей библиотеке нет треков этого исполнителя."
                     };
-                    ui.label(RichText::new(msg).size(13.0).color(MUT));
+                    ui.label(RichText::new(msg).size(13.0).color(muted()));
                 }
 
                 if !info.top.is_empty() {
@@ -5600,7 +5853,7 @@ impl App {
                         RichText::new("Популярные треки")
                             .size(16.0)
                             .strong()
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(4.0);
                     let top = info.top.clone();
@@ -5621,7 +5874,7 @@ impl App {
                         RichText::new("Релизы")
                             .size(16.0)
                             .strong()
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(6.0);
                     let mut picked: Option<(String, String)> = None;
@@ -5647,7 +5900,7 @@ impl App {
         let w = 132.0;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 186.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(10), CARD);
+            ui.painter().rect_filled(rect, CornerRadius::same(10), card());
         }
         let cover = Rect::from_min_size(
             egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
@@ -5664,14 +5917,14 @@ impl App {
                 p.image(tex, cover, uv_full(), Color32::WHITE);
             }
             None => {
-                p.rect_filled(cover, CornerRadius::same(8), CARD_HOVER);
+                p.rect_filled(cover, CornerRadius::same(8), card_hover());
                 let letter: String = al.name.chars().take(1).collect();
                 p.text(
                     cover.center(),
                     Align2::CENTER_CENTER,
                     letter,
                     FontId::proportional(34.0),
-                    MUT,
+                    muted(),
                 );
             }
         }
@@ -5684,7 +5937,7 @@ impl App {
             Align2::LEFT_TOP,
             name,
             FontId::proportional(12.5),
-            TXT,
+            txt(),
         );
         let mut meta = Vec::new();
         if let Some(y) = al.year {
@@ -5698,7 +5951,7 @@ impl App {
             Align2::LEFT_TOP,
             meta.join(" • "),
             FontId::proportional(10.5),
-            MUT,
+            muted(),
         );
         let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         clicked
@@ -5771,7 +6024,7 @@ impl App {
                 Some(tex) => ui.painter().image(tex, img_rect, uv_full(), Color32::WHITE),
                 None => ui
                     .painter()
-                    .rect_filled(img_rect, CornerRadius::same(8), CARD_HOVER),
+                    .rect_filled(img_rect, CornerRadius::same(8), card_hover()),
             };
             ui.add_space(16.0);
             ui.vertical(|ui| {
@@ -5782,9 +6035,9 @@ impl App {
                     .filter(|k| !k.is_empty())
                     .map(|k| k.to_uppercase())
                     .unwrap_or_else(|| "РЕЛИЗ".to_string());
-                ui.label(RichText::new(eyebrow).size(11.0).strong().color(MUT));
+                ui.label(RichText::new(eyebrow).size(11.0).strong().color(muted()));
                 ui.add_space(2.0);
-                ui.label(RichText::new(&name).size(26.0).strong().color(TXT));
+                ui.label(RichText::new(&name).size(26.0).strong().color(txt()));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let mut meta: Vec<String> = Vec::new();
@@ -5792,11 +6045,11 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         for (ai, (aname, aid)) in header_artists.iter().enumerate() {
                             if ai > 0 {
-                                ui.label(RichText::new(",").size(12.5).color(MUT));
+                                ui.label(RichText::new(",").size(12.5).color(muted()));
                             }
                             let a = ui.add(
                                 egui::Label::new(
-                                    RichText::new(aname).size(12.5).color(MUT),
+                                    RichText::new(aname).size(12.5).color(muted()),
                                 )
                                 .sense(Sense::click()),
                             );
@@ -5817,7 +6070,7 @@ impl App {
                     ui.label(
                         RichText::new(format!("• {}", meta.join(" • ")))
                             .size(12.5)
-                            .color(MUT),
+                            .color(muted()),
                     );
                 });
                 ui.add_space(10.0);
@@ -5826,7 +6079,7 @@ impl App {
                         RichText::new("▶  Играть всё")
                             .size(13.0)
                             .strong()
-                            .color(Color32::BLACK),
+                            .color(on_accent()),
                     )
                     .fill(accent())
                     .corner_radius(16)
@@ -5862,7 +6115,7 @@ impl App {
                     "Spotify не отдаёт треки этого релиза из твоего региона. \
                      Включи VPN только для spotylite — и релиз откроется."
                 };
-                ui.label(RichText::new(msg).size(14.0).color(MUT));
+                ui.label(RichText::new(msg).size(14.0).color(muted()));
             });
             return;
         }
@@ -5873,12 +6126,12 @@ impl App {
     /// Вкладка «Что нового»: короткая история изменений.
     fn new_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.label(RichText::new("Что нового").size(26.0).strong().color(TXT));
+        ui.label(RichText::new("Что нового").size(26.0).strong().color(txt()));
         ui.add_space(2.0);
         ui.label(
             RichText::new("Коротко о том, что появилось в последних версиях")
                 .size(12.0)
-                .color(MUT),
+                .color(muted()),
         );
         ui.add_space(14.0);
         egui::ScrollArea::vertical()
@@ -5887,7 +6140,7 @@ impl App {
             .show(ui, |ui| {
                 for (ver, when, items) in CHANGELOG {
                     egui::Frame::NONE
-                        .fill(CARD)
+                        .fill(card())
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
@@ -5899,7 +6152,7 @@ impl App {
                                         .strong()
                                         .color(accent()),
                                 );
-                                ui.label(RichText::new(*when).size(11.5).color(MUT));
+                                ui.label(RichText::new(*when).size(11.5).color(muted()));
                             });
                             ui.add_space(7.0);
                             for it in *items {
@@ -5910,7 +6163,7 @@ impl App {
                                     ui.label(
                                         RichText::new(*it)
                                             .size(12.5)
-                                            .color(TXT),
+                                            .color(txt()),
                                     );
                                 });
                                 ui.add_space(3.0);
@@ -6044,7 +6297,7 @@ impl App {
             ] {
                 let on = active == v;
                 let col = if on {
-                    Color32::from_rgb(0x07, 0x0a, 0x0d)
+                    on_accent()
                 } else {
                     Color32::from_rgb(0xe4, 0xe9, 0xef)
                 };
@@ -6074,7 +6327,7 @@ impl App {
                         }
                         let on = self.settings.vinyl_big;
                         let col = if on {
-                            Color32::from_rgb(0x07, 0x0a, 0x0d)
+                            on_accent()
                         } else {
                             Color32::from_rgb(0xe4, 0xe9, 0xef)
                         };
@@ -6217,7 +6470,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (ai, (aname, aid)) in artists.iter().enumerate() {
                 if ai > 0 {
-                    ui.label(RichText::new(",").size(size).color(MUT));
+                    ui.label(RichText::new(",").size(size).color(STAGE_MUT));
                 }
                 let a = ui.add(
                     egui::Label::new(RichText::new(aname).size(size).color(color))
@@ -6309,7 +6562,7 @@ impl App {
         } else {
             4.5 * k
         };
-        p.circle_filled(egui::pos2(kx, rect.center().y), kr, TXT);
+        p.circle_filled(egui::pos2(kx, rect.center().y), kr, STAGE_TXT);
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         ui.add_space(2.0 * k);
         ui.allocate_ui_with_layout(
@@ -6320,7 +6573,7 @@ impl App {
                 ui.label(
                     RichText::new(fmt_time(played))
                         .size(11.5 * k)
-                        .color(MUT),
+                        .color(STAGE_MUT),
                 );
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
@@ -6328,7 +6581,7 @@ impl App {
                         ui.label(
                             RichText::new(fmt_time(dur))
                                 .size(11.5 * k)
-                                .color(MUT),
+                                .color(STAGE_MUT),
                         );
                     },
                 );
@@ -6398,7 +6651,7 @@ impl App {
         ui.add_space(4.0 * k);
         ui.add(
             egui::Label::new(
-                RichText::new(&t.name).size(title_size).strong().color(TXT),
+                RichText::new(&t.name).size(title_size).strong().color(STAGE_TXT),
             )
             .wrap(),
         );
@@ -6427,7 +6680,7 @@ impl App {
         if !meta.is_empty() {
             ui.add_space(3.0 * k);
             ui.label(
-                RichText::new(meta.join("  ·  ")).size(12.5 * k).color(MUT),
+                RichText::new(meta.join("  ·  ")).size(12.5 * k).color(STAGE_MUT),
             );
         }
     }
@@ -6503,7 +6756,7 @@ impl App {
                 RichText::new("ТЕКСТ ПЕСНИ")
                     .size(11.0 * k)
                     .strong()
-                    .color(MUT),
+                    .color(STAGE_MUT),
             );
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
@@ -6965,7 +7218,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         "СЕЙЧАС ИГРАЕТ",
                         FontId::proportional(10.5),
-                        Color32::from_rgb(0x07, 0x0a, 0x0d),
+                        on_accent(),
                     );
                     ui.label(
                         RichText::new("SIDE A")
@@ -6977,7 +7230,7 @@ impl App {
                 ui.add_space((h * 0.065).clamp(10.0, 34.0));
                 ui.add(
                     egui::Label::new(
-                        RichText::new(&t.name).size(title_sz).strong().color(TXT),
+                        RichText::new(&t.name).size(title_sz).strong().color(STAGE_TXT),
                     )
                     .wrap(),
                 );
@@ -7016,7 +7269,7 @@ impl App {
                 if !meta.is_empty() {
                     ui.add_space(3.0);
                     ui.label(
-                        RichText::new(meta.join("  ·  ")).size(12.5).color(MUT),
+                        RichText::new(meta.join("  ·  ")).size(12.5).color(STAGE_MUT),
                     );
                 }
                 info_bottom = ui.min_rect().bottom();
@@ -7210,7 +7463,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     ui.add(
                         egui::Label::new(
-                            RichText::new(&t.name).size(20.0).strong().color(TXT),
+                            RichText::new(&t.name).size(20.0).strong().color(STAGE_TXT),
                         )
                         .wrap(),
                     );
@@ -7289,7 +7542,7 @@ impl App {
                     ui.vertical_centered(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&t.name).size(18.0).strong().color(TXT),
+                                RichText::new(&t.name).size(18.0).strong().color(STAGE_TXT),
                             )
                             .wrap(),
                         );
@@ -7366,7 +7619,7 @@ impl App {
             })
             .size(16.0)
             .strong()
-            .color(TXT),
+            .color(txt()),
         )
             .collapsible(false)
             .resizable(false)
@@ -7375,7 +7628,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.add_space(2.0);
-                ui.label(RichText::new("Название").size(11.0).strong().color(MUT));
+                ui.label(RichText::new("Название").size(11.0).strong().color(muted()));
                 ui.add_space(3.0);
                 let name = ui.add_sized(
                     [ui.available_width(), 30.0],
@@ -7391,7 +7644,7 @@ impl App {
                     RichText::new("Описание (необязательно)")
                         .size(11.0)
                         .strong()
-                        .color(MUT),
+                        .color(muted()),
                 );
                 ui.add_space(3.0);
                 ui.add_sized(
@@ -7409,7 +7662,7 @@ impl App {
                     ui.label(
                         RichText::new(e)
                             .size(11.5)
-                            .color(Color32::from_rgb(255, 120, 110)),
+                            .color(danger_col()),
                     );
                 }
                 ui.add_space(12.0);
@@ -7429,9 +7682,9 @@ impl App {
                         })
                         .size(13.0)
                         .strong()
-                        .color(if ready { Color32::BLACK } else { MUT }),
+                        .color(if ready { on_accent() } else { muted() }),
                     )
-                    .fill(if ready { accent() } else { CARD })
+                    .fill(if ready { accent() } else { card() })
                     .corner_radius(8)
                     .min_size(Vec2::new(170.0, 32.0));
                     if ui.add_enabled(ready, btn).clicked() {
@@ -7439,8 +7692,8 @@ impl App {
                     }
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Отмена").size(12.5).color(TXT))
-                                .fill(CARD)
+                            egui::Button::new(RichText::new("Отмена").size(12.5).color(txt()))
+                                .fill(card())
                                 .corner_radius(8)
                                 .min_size(Vec2::new(84.0, 32.0)),
                         )
@@ -7507,7 +7760,7 @@ impl App {
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(110));
                 let _ = resp;
             });
-        egui::Window::new(RichText::new("Удалить плейлист?").size(16.0).strong().color(TXT))
+        egui::Window::new(RichText::new("Удалить плейлист?").size(16.0).strong().color(txt()))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -7521,13 +7774,13 @@ impl App {
                         pl.name
                     ))
                     .size(13.0)
-                    .color(TXT),
+                    .color(txt()),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("Плейлист исчезнет из списка слева. Это действие нельзя отменить.")
                         .size(11.5)
-                        .color(MUT),
+                        .color(muted()),
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -7540,12 +7793,12 @@ impl App {
                         })
                         .size(13.0)
                         .strong()
-                        .color(if ready { Color32::WHITE } else { MUT }),
+                        .color(if ready { on_accent() } else { muted() }),
                     )
                     .fill(if ready {
                         Color32::from_rgb(0xd9, 0x3a, 0x3a)
                     } else {
-                        CARD
+                        card()
                     })
                     .corner_radius(8)
                     .min_size(Vec2::new(120.0, 32.0));
@@ -7554,8 +7807,8 @@ impl App {
                     }
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Отмена").size(12.5).color(TXT))
-                                .fill(CARD)
+                            egui::Button::new(RichText::new("Отмена").size(12.5).color(txt()))
+                                .fill(card())
                                 .corner_radius(8)
                                 .min_size(Vec2::new(84.0, 32.0)),
                         )
@@ -7583,7 +7836,7 @@ impl App {
     /// Раздел «Обновление» в настройках: версия, проверка, загрузка и установка.
     fn update_section(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        ui.label(RichText::new("ОБНОВЛЕНИЕ").size(11.0).strong().color(MUT));
+        ui.label(RichText::new("ОБНОВЛЕНИЕ").size(11.0).strong().color(muted()));
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
@@ -7591,7 +7844,7 @@ impl App {
                 update::CURRENT_VERSION
             ))
             .size(12.5)
-            .color(TXT),
+            .color(txt()),
         );
         ui.add_space(4.0);
         match self.upd_state.clone() {
@@ -7603,7 +7856,7 @@ impl App {
             UpdState::Checking => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Проверяю GitHub…").size(12.0).color(MUT));
+                    ui.label(RichText::new("Проверяю GitHub…").size(12.0).color(muted()));
                 });
             }
             UpdState::UpToDate => {
@@ -7622,7 +7875,7 @@ impl App {
                     RichText::new(format!("Доступна версия v{}", rel.version))
                         .size(12.5)
                         .strong()
-                        .color(TXT),
+                        .color(txt()),
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -7636,7 +7889,7 @@ impl App {
                                 "В релизе нет готового spotylite.exe — скачайте вручную.",
                             )
                             .size(12.0)
-                            .color(MUT),
+                            .color(muted()),
                         );
                     }
                     if !rel.html_url.is_empty()
@@ -7653,7 +7906,7 @@ impl App {
                         "Новая версия скачается в фоне и установится при перезапуске.",
                     )
                     .size(11.5)
-                    .color(MUT),
+                    .color(muted()),
                 );
             }
             UpdState::Downloading(_rel) => {
@@ -7662,7 +7915,7 @@ impl App {
                     ui.label(
                         RichText::new("Скачиваю обновление с GitHub…")
                             .size(12.0)
-                            .color(MUT),
+                            .color(muted()),
                     );
                 });
             }
@@ -7695,14 +7948,14 @@ impl App {
                         "Плеер и Soloist закроются, файл заменится и spotylite откроется заново.",
                     )
                     .size(11.5)
-                    .color(MUT),
+                    .color(muted()),
                 );
             }
             UpdState::Failed(e) => {
                 ui.label(
                     RichText::new(format!("Не удалось проверить обновления: {e}"))
                         .size(12.0)
-                        .color(Color32::from_rgb(0xe0, 0x6c, 0x75)),
+                        .color(danger_col()),
                 );
                 ui.add_space(4.0);
                 if upd_button(ui, "Проверить снова", false).clicked() {
@@ -7715,12 +7968,12 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.label(RichText::new("Настройки").size(26.0).strong().color(TXT));
+        ui.label(RichText::new("Настройки").size(26.0).strong().color(txt()));
         ui.add_space(2.0);
         ui.label(
             RichText::new("Изменения сохраняются сразу")
                 .size(12.0)
-                .color(MUT),
+                .color(muted()),
         );
         ui.add_space(12.0);
 
@@ -7753,7 +8006,7 @@ impl App {
                                     p.rect_filled(
                                         rect,
                                         CornerRadius::same(8),
-                                        Color32::from_rgb(0x17, 0x1b, 0x22),
+                                        card(),
                                     );
                                 }
                                 p.text(
@@ -7762,9 +8015,9 @@ impl App {
                                     c.label(),
                                     FontId::proportional(13.0),
                                     if on {
-                                        Color32::from_rgb(0x07, 0x0a, 0x0d)
+                                        on_accent()
                                     } else {
-                                        TXT
+                                        txt()
                                     },
                                 );
                                 if resp.clicked() {
@@ -7781,7 +8034,7 @@ impl App {
             ui.painter().rect_filled(
                 sep_rect,
                 0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                overlay_alpha(18),
             );
             ui.add_space(14.0);
             ui.allocate_ui_with_layout(
@@ -7792,7 +8045,7 @@ impl App {
                         RichText::new(cat.label())
                             .size(17.0)
                             .strong()
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
@@ -7829,7 +8082,7 @@ impl App {
                                              мини-плеер, устройство и громкость.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_space(4.0);
                                     changed |= ui
@@ -7848,7 +8101,7 @@ impl App {
                                         RichText::new("Панели на витринах")
                                             .size(12.5)
                                             .strong()
-                                            .color(TXT),
+                                            .color(txt()),
                                     );
                                     changed |= ui
                                         .checkbox(
@@ -7899,7 +8152,7 @@ impl App {
                                             33.333 * s.spin_speed
                                         ))
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_space(6.0);
                                     changed |= settings_scale_slider(
@@ -7917,7 +8170,7 @@ impl App {
                                         ui.label(
                                             RichText::new("Диск в режиме «Большой диск»:")
                                                 .size(12.5)
-                                                .color(TXT),
+                                                .color(txt()),
                                         );
                                         ui.add_space(2.0);
                                         for side in DiscSide::all() {
@@ -7946,7 +8199,7 @@ impl App {
                                         ui.label(
                                             RichText::new("Обложка на «Постере»:")
                                                 .size(12.5)
-                                                .color(TXT),
+                                                .color(txt()),
                                         );
                                         ui.add_space(2.0);
                                         for side in DiscSide::all() {
@@ -7965,7 +8218,7 @@ impl App {
                                              фотография исполнителя.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                 }
                                 SettingsCat::Waves => {
@@ -7992,7 +8245,7 @@ impl App {
                                              текстом вплоть до полного отключения (0%).",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_space(4.0);
                                     changed |= backdrop_setting_ui(
@@ -8026,7 +8279,7 @@ impl App {
                                              «Текст» используется размер с «Винила».",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     changed |= settings_scale_slider(
                                         ui,
@@ -8059,7 +8312,7 @@ impl App {
                                             "Размеры кнопок и строки поиска в верхней панели и левой колонке.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     changed |= settings_scale_slider(
                                         ui,
@@ -8126,14 +8379,14 @@ impl App {
                                              в нижней панели плеера — место выбирается ниже.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_enabled_ui(s.clock, |ui| {
                                         ui.label(
                                             RichText::new("Обычные разделы:")
                                                 .size(12.5)
                                                 .strong()
-                                                .color(TXT),
+                                                .color(txt()),
                                         );
                                         for p in ClockPos::all() {
                                             changed |= ui
@@ -8145,7 +8398,7 @@ impl App {
                                             RichText::new("Витрины:")
                                                 .size(12.5)
                                                 .strong()
-                                                .color(TXT),
+                                                .color(txt()),
                                         );
                                         ui.label(
                                             RichText::new(
@@ -8153,7 +8406,7 @@ impl App {
                                                  самого экрана — для каждой витрины место своё.",
                                             )
                                             .size(11.5)
-                                            .color(MUT),
+                                            .color(muted()),
                                         );
                                         changed |= stage_clock_setting_ui(
                                             ui,
@@ -8190,7 +8443,7 @@ impl App {
                                              подходит к левому или верхнему краю окна.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_space(6.0);
                                     changed |= ui
@@ -8211,7 +8464,7 @@ impl App {
                                             "Панель можно тянуть за правый край: в узком виде остаются только обложки.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                 }
                                 SettingsCat::Home => {
@@ -8233,7 +8486,7 @@ impl App {
                                              Ссылку берём в Spotify: плейлист → «...» → Поделиться.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     changed |= ui
                                         .add(
@@ -8249,7 +8502,7 @@ impl App {
                                                 "Пока пусто — соберу подборку из любимых.",
                                             )
                                             .size(11.0)
-                                            .color(MUT),
+                                            .color(muted()),
                                         );
                                     }
                                 }
@@ -8261,7 +8514,7 @@ impl App {
                                                  в Spotify — устройство «Spotylite» появится здесь.",
                                             )
                                             .size(11.5)
-                                            .color(MUT),
+                                            .color(muted()),
                                         );
                                     } else {
                                         let mut pick: Option<String> = None;
@@ -8288,9 +8541,9 @@ impl App {
                                             egui::Button::new(
                                                 RichText::new("Обновить список")
                                                     .size(12.0)
-                                                    .color(TXT),
+                                                    .color(txt()),
                                             )
-                                            .fill(CARD)
+                                            .fill(card())
                                             .corner_radius(6),
                                         )
                                         .clicked()
@@ -8306,7 +8559,7 @@ impl App {
                                                 self.profile.name
                                             ))
                                             .size(12.0)
-                                            .color(TXT),
+                                            .color(txt()),
                                         );
                                         ui.add_space(4.0);
                                     }
@@ -8315,9 +8568,9 @@ impl App {
                                             egui::Button::new(
                                                 RichText::new("Переподключить Spotify")
                                                     .size(12.5)
-                                                    .color(TXT),
+                                                    .color(txt()),
                                             )
-                                            .fill(CARD)
+                                            .fill(card())
                                             .corner_radius(6),
                                         )
                                         .on_hover_text(
@@ -8331,10 +8584,60 @@ impl App {
                                 }
                                 SettingsCat::Appearance => {
                                     ui.label(
+                                        RichText::new("Основной цвет")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(txt()),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Фон окна, панелей, карточек и полей. Остальные \
+                                             поверхности и текст подстраиваются под него.",
+                                        )
+                                        .size(11.5)
+                                        .color(muted()),
+                                    );
+                                    ui.add_space(4.0);
+                                    const MAIN_PRESETS: [(&str, &str); 8] = [
+                                        ("Ночной", "#101216"),
+                                        ("Чёрный", "#060709"),
+                                        ("Графит", "#191b1f"),
+                                        ("Тёмно-синий", "#0b1424"),
+                                        ("Тёмно-фиолетовый", "#151026"),
+                                        ("Хвойный", "#0a1712"),
+                                        ("Бордовый", "#1d0f15"),
+                                        ("Тёплый", "#1b1610"),
+                                    ];
+                                    changed |= color_picker(
+                                        ui,
+                                        &mut s.main_color,
+                                        &MAIN_PRESETS,
+                                        [0x10, 0x12, 0x16],
+                                        "#101216",
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Можно выбрать готовый оттенок, открыть палитру \
+                                             или вписать HEX-код. Цвет применяется сразу.",
+                                        )
+                                        .size(11.5)
+                                        .color(muted()),
+                                    );
+                                    if parse_hex_color(&s.main_color).is_none() {
+                                        ui.label(
+                                            RichText::new(
+                                                "HEX-код не распознан — останется прежний цвет.",
+                                            )
+                                            .size(11.5)
+                                            .color(warn_col()),
+                                        );
+                                    }
+                                    ui.add_space(16.0);
+                                    ui.label(
                                         RichText::new("Цвет акцента")
                                             .size(13.5)
                                             .strong()
-                                            .color(TXT),
+                                            .color(txt()),
                                     );
                                     ui.label(
                                         RichText::new(
@@ -8342,10 +8645,10 @@ impl App {
                                              переключатели и подсветка.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_space(4.0);
-                                    const PRESETS: [(&str, &str); 8] = [
+                                    const ACCENT_PRESETS: [(&str, &str); 8] = [
                                         ("Зелёный", "#1db954"),
                                         ("Изумруд", "#10b981"),
                                         ("Голубой", "#38bdf8"),
@@ -8355,74 +8658,20 @@ impl App {
                                         ("Оранжевый", "#f97316"),
                                         ("Красный", "#ef4444"),
                                     ];
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                        for (name, hex) in PRESETS {
-                                            let col = parse_hex_color(hex)
-                                                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
-                                                .unwrap_or(TXT);
-                                            let active = s
-                                                .accent_color
-                                                .trim()
-                                                .eq_ignore_ascii_case(hex);
-                                            let b = egui::Button::new("")
-                                                .fill(col)
-                                                .corner_radius(7)
-                                                .stroke(Stroke::new(
-                                                    if active { 2.0_f32 } else { 1.0_f32 },
-                                                    if active {
-                                                        TXT
-                                                    } else {
-                                                        Color32::from_rgba_unmultiplied(
-                                                            255, 255, 255, 36,
-                                                        )
-                                                    },
-                                                ))
-                                                .min_size(Vec2::new(34.0, 24.0));
-                                            if ui.add(b).on_hover_text(name).clicked() {
-                                                s.accent_color = hex.to_string();
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Свой цвет:").size(12.5).color(TXT),
-                                        );
-                                        let mut rgb = parse_hex_color(&s.accent_color)
-                                            .unwrap_or([0x1d, 0xb9, 0x54]);
-                                        if ui
-                                            .color_edit_button_srgb(&mut rgb)
-                                            .on_hover_text("Палитра")
-                                            .changed()
-                                        {
-                                            s.accent_color = color_hex(Color32::from_rgb(
-                                                rgb[0], rgb[1], rgb[2],
-                                            ));
-                                            changed = true;
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(&mut s.accent_color)
-                                                    .desired_width(96.0)
-                                                    .font(FontId::monospace(12.5))
-                                                    .text_color(TXT)
-                                                    .hint_text("#1db954"),
-                                            )
-                                            .on_hover_text("HEX-код вида #rrggbb")
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    });
+                                    changed |= color_picker(
+                                        ui,
+                                        &mut s.accent_color,
+                                        &ACCENT_PRESETS,
+                                        [0x1d, 0xb9, 0x54],
+                                        "#1db954",
+                                    );
                                     ui.label(
                                         RichText::new(
                                             "Можно выбрать готовый цвет, открыть палитру или \
                                              вписать HEX-код. Цвет применяется сразу.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     if parse_hex_color(&s.accent_color).is_none() {
                                         ui.label(
@@ -8430,7 +8679,7 @@ impl App {
                                                 "HEX-код не распознан — останется прежний цвет.",
                                             )
                                             .size(11.5)
-                                            .color(Color32::from_rgb(0xe6, 0x8a, 0x6a)),
+                                            .color(warn_col()),
                                         );
                                     }
                                 }
@@ -8444,7 +8693,7 @@ impl App {
                                              работают всегда. Правый клик по значку — мини-плеер, управление и выход.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                     ui.add_space(8.0);
                                     changed |= ui
@@ -8459,7 +8708,7 @@ impl App {
                                             ui.label(
                                                 RichText::new("Application ID:")
                                                     .size(12.0)
-                                                    .color(MUT),
+                                                    .color(muted()),
                                             );
                                             changed |= ui
                                                 .add(
@@ -8468,7 +8717,7 @@ impl App {
                                                     )
                                                     .desired_width(190.0)
                                                     .font(FontId::monospace(12.0))
-                                                    .text_color(TXT)
+                                                    .text_color(txt())
                                                     .hint_text("числовой ID приложения"),
                                                 )
                                                 .on_hover_text(
@@ -8484,15 +8733,15 @@ impl App {
                                              приложения. Статус появится при воспроизведении.",
                                         )
                                         .size(11.5)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                 }
                                 SettingsCat::About => {
                                     ui.horizontal(|ui| {
                                         let new_btn = egui::Button::new(
-                                            RichText::new("Что нового").size(13.0).color(TXT),
+                                            RichText::new("Что нового").size(13.0).color(txt()),
                                         )
-                                        .fill(CARD)
+                                        .fill(card())
                                         .corner_radius(8)
                                         .min_size(Vec2::new(120.0, 28.0));
                                         if ui
@@ -8530,7 +8779,7 @@ impl App {
                                             update::CURRENT_VERSION
                                         ))
                                         .size(12.0)
-                                        .color(MUT),
+                                        .color(muted()),
                                     );
                                 }
                             }
@@ -8545,7 +8794,8 @@ impl App {
             let new_links = year_link_ids(&s.year_links);
             self.settings = s;
             self.settings_dirty = Some(Instant::now());
-            // Цвет акцента применяем сразу, не дожидаясь сохранения на диск.
+            // Основной цвет и акцент применяем сразу, не дожидаясь сохранения на диск.
+            set_main(&self.settings.main_color);
             set_accent(&self.settings.accent_color);
             if old_links != new_links {
                 self.req(api::Req::YearPlaylists(new_links));
@@ -8577,7 +8827,7 @@ impl App {
             ui.label(
                 RichText::new(format!("Привет, {}!", self.profile.name))
                     .size(18.0)
-                    .color(TXT),
+                    .color(txt()),
             );
             ui.add_space(10.0);
         }
@@ -8604,7 +8854,7 @@ impl App {
                         RichText::new(&sec.title)
                             .size(15.0)
                             .strong()
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -8638,7 +8888,7 @@ impl App {
                         RichText::new("Твои плейлисты")
                             .size(15.0)
                             .strong()
-                            .color(TXT),
+                            .color(txt()),
                     );
                     ui.add_space(6.0);
                     for pl in &playlists {
@@ -8649,7 +8899,7 @@ impl App {
                         );
                         let p = ui.painter();
                         if resp.hovered() {
-                            p.rect_filled(rect, CornerRadius::same(8), CARD_HOVER);
+                            p.rect_filled(rect, CornerRadius::same(8), card_hover());
                         }
                         let img = Rect::from_min_size(
                             egui::pos2(rect.left() + 10.0, rect.center().y - 20.0),
@@ -8662,14 +8912,14 @@ impl App {
                             .map(|t| t.id());
                         match tex_id {
                             Some(tex) => p.image(tex, img, uv_full(), Color32::WHITE),
-                            None => p.rect_filled(img, CornerRadius::same(6), CARD_HOVER),
+                            None => p.rect_filled(img, CornerRadius::same(6), card_hover()),
                         };
                         p.text(
                             egui::pos2(img.right() + 12.0, rect.center().y - 8.0),
                             Align2::LEFT_CENTER,
                             &pl.name,
                             FontId::proportional(14.0),
-                            TXT,
+                            txt(),
                         );
                         p.text(
                             egui::pos2(img.right() + 12.0, rect.center().y + 10.0),
@@ -8680,7 +8930,7 @@ impl App {
                                 "Плейлист".to_string()
                             },
                             FontId::proportional(11.5),
-                            MUT,
+                            muted(),
                         );
                         if resp.clicked() {
                             picked = Some((pl.id.clone(), pl.name.clone()));
@@ -8696,7 +8946,7 @@ impl App {
                             "Все разделы скрыты. Включи нужные в «Настройках».",
                         )
                         .size(14.0)
-                        .color(MUT),
+                        .color(muted()),
                     );
                 }
             });
@@ -8727,7 +8977,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 166.0), Sense::click());
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(10), CARD);
+            p.rect_filled(rect, CornerRadius::same(10), card());
         }
         let cover = Rect::from_min_size(
             egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
@@ -8743,14 +8993,14 @@ impl App {
                 p.image(tex, cover, uv_full(), Color32::WHITE);
             }
             None => {
-                p.rect_filled(cover, CornerRadius::same(8), CARD_HOVER);
+                p.rect_filled(cover, CornerRadius::same(8), card_hover());
                 let letter: String = pl.name.chars().take(1).collect();
                 p.text(
                     cover.center(),
                     Align2::CENTER_CENTER,
                     letter,
                     FontId::proportional(34.0),
-                    MUT,
+                    muted(),
                 );
             }
         };
@@ -8764,7 +9014,7 @@ impl App {
             Align2::LEFT_TOP,
             name,
             FontId::proportional(12.5),
-            TXT,
+            txt(),
         );
         p.text(
             egui::pos2(rect.left() + 6.0, cover.bottom() + 28.0),
@@ -8775,7 +9025,7 @@ impl App {
                 format!("{} треков", pl.total)
             },
             FontId::proportional(10.5),
-            MUT,
+            muted(),
         );
         let clicked = resp.clicked();
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -8801,26 +9051,26 @@ impl App {
         let p = ui.painter();
         let is_cur = self.now.as_ref().map(|n| n.uri == t.uri).unwrap_or(false);
         if is_cur {
-            p.rect_filled(rect, CornerRadius::same(8), CARD);
+            p.rect_filled(rect, CornerRadius::same(8), card());
         } else if resp.hovered() {
-            p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x15, 0x19, 0x1f));
+            p.rect_filled(rect, CornerRadius::same(8), row_hover());
         }
         p.text(
             egui::pos2(rect.left() + 20.0, cy),
             Align2::CENTER_CENTER,
             format!("{}", i + 1),
             FontId::proportional(12.5),
-            MUT,
+            muted(),
         );
         let img = Rect::from_min_size(egui::pos2(rect.left() + 40.0, cy - 19.0), Vec2::splat(38.0));
         if let Some(url) = &t.image {
             if let Some(tex) = self.tex(url) {
                 p.image(tex.id(), img, uv_full(), Color32::WHITE);
             } else {
-                p.rect_filled(img, CornerRadius::same(5), CARD_HOVER);
+                p.rect_filled(img, CornerRadius::same(5), card_hover());
             }
         } else {
-            p.rect_filled(img, CornerRadius::same(5), CARD_HOVER);
+            p.rect_filled(img, CornerRadius::same(5), card_hover());
         }
         // Текст обрезаем, чтобы длинные названия не заезжали на лайк и время.
         let tp = p.with_clip_rect(Rect::from_min_max(
@@ -8832,7 +9082,7 @@ impl App {
             Align2::LEFT_CENTER,
             &t.name,
             FontId::proportional(14.0),
-            if is_cur { accent() } else { TXT },
+            if is_cur { accent() } else { txt() },
         );
         // Имена исполнителей под названием трека кликабельны по отдельности:
         // клик открывает именно выбранного исполнителя, а не первого.
@@ -8851,14 +9101,14 @@ impl App {
             );
             let comma_w = ui
                 .painter()
-                .layout_no_wrap(", ".to_string(), font.clone(), MUT)
+                .layout_no_wrap(", ".to_string(), font.clone(), muted())
                 .size()
                 .x;
             let mut x = img.right() + 12.0;
             for (ai, (name, aid)) in artists.iter().enumerate() {
                 let w = ui
                     .painter()
-                    .layout_no_wrap(name.clone(), font.clone(), MUT)
+                    .layout_no_wrap(name.clone(), font.clone(), muted())
                     .size()
                     .x;
                 let seg = Rect::from_min_max(
@@ -8881,7 +9131,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     name,
                     font.clone(),
-                    if aresp.hovered() { TXT } else { MUT },
+                    if aresp.hovered() { txt() } else { muted() },
                 );
                 if aresp.clicked() {
                     clicked_artist = Some((aid.clone(), name.clone()));
@@ -8896,7 +9146,7 @@ impl App {
                         Align2::LEFT_CENTER,
                         ", ",
                         font.clone(),
-                        MUT,
+                        muted(),
                     );
                     x += comma_w;
                 }
@@ -8905,9 +9155,9 @@ impl App {
         let hcol = if liked {
             accent()
         } else if hresp.hovered() {
-            TXT
+            txt()
         } else {
-            Color32::from_rgb(0x6d, 0x77, 0x84)
+            muted()
         };
         p.text(
             heart.center(),
@@ -8921,7 +9171,7 @@ impl App {
             Align2::RIGHT_CENTER,
             fmt_time(t.duration_ms),
             FontId::proportional(12.0),
-            MUT,
+            muted(),
         );
         let over_heart = resp
             .interact_pointer_pos()
@@ -9165,7 +9415,7 @@ impl App {
         };
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(19.0).strong().color(TXT));
+            ui.label(RichText::new(title).size(19.0).strong().color(txt()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("✕")
@@ -9198,12 +9448,12 @@ impl App {
                 let on = self.panel == tab;
                 let b = egui::Button::new(
                     RichText::new(label).size(12.0).color(if on {
-                        Color32::from_rgb(0x07, 0x0a, 0x0d)
+                        on_accent()
                     } else {
-                        MUT
+                        muted()
                     }),
                 )
-                .fill(if on { accent() } else { Color32::from_rgb(0x16, 0x1a, 0x20) })
+                .fill(if on { accent() } else { card() })
                 .corner_radius(12)
                 .min_size(Vec2::new(0.0, 23.0));
                 if ui.add(b).clicked() && !on {
@@ -9217,7 +9467,7 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new(hint).size(11.5).color(MUT));
+        ui.label(RichText::new(hint).size(11.5).color(muted()));
         ui.add_space(8.0);
 
         match self.panel {
@@ -9248,7 +9498,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), sense);
         let row_rect = rect.expand2(Vec2::new(4.0, 0.0));
         if dragged {
-            ui.painter().rect_filled(row_rect, 6, CARD_HOVER);
+            ui.painter().rect_filled(row_rect, 6, card_hover());
             ui.painter().rect_stroke(
                 row_rect,
                 CornerRadius::same(6),
@@ -9256,7 +9506,7 @@ impl App {
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() && (clickable || draggable) {
-            ui.painter().rect_filled(row_rect, 6, CARD_HOVER);
+            ui.painter().rect_filled(row_rect, 6, card_hover());
         }
         let img = Rect::from_min_size(
             egui::pos2(rect.left(), rect.top() + 4.0),
@@ -9272,7 +9522,7 @@ impl App {
             }
             None => {
                 ui.painter()
-                    .rect_filled(img, CornerRadius::same(6), CARD_HOVER);
+                    .rect_filled(img, CornerRadius::same(6), card_hover());
             }
         }
         let x = img.right() + 9.0;
@@ -9285,14 +9535,14 @@ impl App {
             Align2::LEFT_CENTER,
             &t.name,
             FontId::proportional(13.0),
-            TXT,
+            txt(),
         );
         tp.text(
             egui::pos2(x, rect.center().y + 9.0),
             Align2::LEFT_CENTER,
             &t.artists,
             FontId::proportional(11.5),
-            MUT,
+            muted(),
         );
         if resp.secondary_clicked() {
             self.open_track_menu(ui.ctx(), t);
@@ -9326,7 +9576,7 @@ impl App {
             return;
         }
         if self.queue.is_empty() {
-            ui.label(RichText::new("Очередь пуста").size(13.0).color(MUT));
+            ui.label(RichText::new("Очередь пуста").size(13.0).color(muted()));
             return;
         }
         let items = self.queue.clone();
@@ -9379,7 +9629,7 @@ impl App {
             ui.label(
                 RichText::new("Пока пусто: включи что-нибудь, и история начнёт собираться.")
                     .size(12.5)
-                    .color(MUT),
+                    .color(muted()),
             );
             return;
         }
@@ -9422,10 +9672,10 @@ impl App {
             .as_ref()
             .map(|t| format!("{} — {}", t.name, t.artists))
             .unwrap_or_else(|| "Ничего не играет".to_string());
-        ui.label(RichText::new(now_name).size(12.0).color(MUT));
+        ui.label(RichText::new(now_name).size(12.0).color(muted()));
         ui.add_space(8.0);
         let z = self.settings.lyrics_scale.clamp(0.5, 2.5);
-        self.lyrics_body(ui, SIDEBAR, "lyrics_scroll", z);
+        self.lyrics_body(ui, sidebar(), "lyrics_scroll", z);
     }
 
     /// Содержимое текста песни — общее для правой панели и экрана «Сейчас играет».
@@ -9442,7 +9692,7 @@ impl App {
             ui.label(
                 RichText::new("Нажми «Обновить», чтобы найти текст этой песни.")
                     .size(12.5 * z)
-                    .color(MUT),
+                    .color(muted()),
             );
             return;
         };
@@ -9450,7 +9700,7 @@ impl App {
             ui.label(
                 RichText::new("Текст не найден. Он есть не у всех песен — и не всегда в базе.")
                     .size(12.5 * z)
-                    .color(MUT),
+                    .color(muted()),
             );
             return;
         }
@@ -9509,7 +9759,7 @@ impl App {
                     ui.painter().rect_filled(
                         rect,
                         (5.0 * z) as u8,
-                        mix_color(BG, accent(), 0.14),
+                        mix_color(bg(), accent(), 0.14),
                     );
                 }
                 // Дальние строки приглушены — взгляд держится за текущую.
@@ -9523,9 +9773,9 @@ impl App {
                         4 => 0.48,
                         _ => 0.38,
                     };
-                    TXT.gamma_multiply(a)
+                    txt().gamma_multiply(a)
                 } else {
-                    TXT
+                    txt()
                 };
                 ui.painter().with_clip_rect(rect).text(
                     egui::pos2(rect.left() + 2.0 * z, rect.center().y),
@@ -9715,21 +9965,21 @@ impl App {
             )
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x12, 0x15, 0x1a))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x2b, 0x33)))
+                    .fill(menu_panel())
+                    .stroke(Stroke::new(1.0_f32, stroke_col()))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_min_width(248.0);
                         ui.label(
-                            RichText::new("Слушать на устройстве").size(11.5).color(MUT),
+                            RichText::new("Слушать на устройстве").size(11.5).color(muted()),
                         );
                         ui.add_space(6.0);
                         if self.devices.is_empty() {
                             ui.label(
                                 RichText::new("Устройства не найдены")
                                     .size(12.5)
-                                    .color(MUT),
+                                    .color(muted()),
                             );
                         }
                         for d in &self.devices {
@@ -9743,7 +9993,7 @@ impl App {
                                 RichText::new(label).size(13.0).color(if on {
                                     accent()
                                 } else {
-                                    TXT
+                                    txt()
                                 }),
                             )
                             .fill(Color32::TRANSPARENT)
@@ -9803,7 +10053,7 @@ impl App {
                 f.layout_no_wrap(
                     format!("{}%", self.volume),
                     FontId::proportional(11.0 * k),
-                    TXT,
+                    txt(),
                 )
                 .size()
                 .x
@@ -9981,7 +10231,7 @@ impl App {
                     p.rect_filled(
                         img_rect,
                         CornerRadius::same(8),
-                        Color32::from_rgb(0x12, 0x2a, 0x1b),
+                        mix_color(bg(), accent(), 0.16),
                     );
                     p.text(
                         img_rect.center(),
@@ -9998,7 +10248,7 @@ impl App {
                         None => ui.painter().rect_filled(
                             img_rect,
                             CornerRadius::same(8),
-                            CARD_HOVER,
+                            card_hover(),
                         ),
                     };
                 }
@@ -10016,7 +10266,7 @@ impl App {
                         if self.dj_talk {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("Spotify DJ").size(13.5).strong().color(TXT),
+                                    RichText::new("Spotify DJ").size(13.5).strong().color(txt()),
                                 )
                                 .truncate(),
                             );
@@ -10031,23 +10281,23 @@ impl App {
                         } else if let Some(t) = &self.now {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&t.name).size(13.5).strong().color(TXT),
+                                    RichText::new(&t.name).size(13.5).strong().color(txt()),
                                 )
                                 .truncate(),
                             );
                             let artists = t.artist_list();
                             if artists.is_empty() {
-                                ui.label(RichText::new(&t.artists).size(11.5).color(MUT));
+                                ui.label(RichText::new(&t.artists).size(11.5).color(muted()));
                             } else {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 3.0;
                                     for (ai, (aname, aid)) in artists.iter().enumerate() {
                                         if ai > 0 {
-                                            ui.label(RichText::new(",").size(11.5).color(MUT));
+                                            ui.label(RichText::new(",").size(11.5).color(muted()));
                                         }
                                         let a = ui.add(
                                             egui::Label::new(
-                                                RichText::new(aname).size(11.5).color(MUT),
+                                                RichText::new(aname).size(11.5).color(muted()),
                                             )
                                             .truncate()
                                             .sense(Sense::click()),
@@ -10064,7 +10314,7 @@ impl App {
                             }
                         } else {
                             ui.label(
-                                RichText::new("Ничего не играет").size(13.0).color(MUT),
+                                RichText::new("Ничего не играет").size(13.0).color(muted()),
                             );
                         }
                     },
@@ -10160,15 +10410,15 @@ impl App {
                         ui.add_space(8.0);
                         let dj = egui::Button::new(
                             RichText::new("DJ").size(12.5).strong().color(if self.dj {
-                                Color32::from_rgb(0x07, 0x0a, 0x0d)
+                                on_accent()
                             } else {
-                                MUT
+                                muted()
                             }),
                         )
                         .fill(if self.dj {
                             accent()
                         } else {
-                            Color32::from_rgb(0x16, 0x1a, 0x20)
+                            card()
                         })
                         .corner_radius(13)
                         .min_size(Vec2::new(38.0, 26.0));
@@ -10222,7 +10472,7 @@ impl App {
                                 .max_rect(t1)
                                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
                             |ui| {
-                                ui.label(RichText::new(shown_txt).size(11.0).color(MUT));
+                                ui.label(RichText::new(shown_txt).size(11.0).color(muted()));
                             },
                         );
                         ui.add_space(8.0);
@@ -10243,7 +10493,7 @@ impl App {
                                 .max_rect(t2)
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             |ui| {
-                                ui.label(RichText::new(dur_txt).size(11.0).color(MUT));
+                                ui.label(RichText::new(dur_txt).size(11.0).color(muted()));
                             },
                         );
                     },
@@ -10270,7 +10520,7 @@ impl App {
                         ui.label(
                             RichText::new(format!("{}%", self.volume))
                                 .size(10.5)
-                                .color(MUT),
+                                .color(muted()),
                         );
                     },
                 );
@@ -10453,12 +10703,12 @@ impl App {
                 if self.playing {
                     accent()
                 } else {
-                    Color32::from_rgb(0x1d, 0x8c, 0x4a)
+                    accent_dim()
                 }
             } else if resp.hovered() {
-                Color32::from_rgb(0x55, 0x60, 0x6c)
+                muted()
             } else {
-                Color32::from_rgb(0x40, 0x48, 0x54)
+                faint()
             };
             let bar = Rect::from_center_size(egui::pos2(x, rect.center().y), Vec2::new(bw, h));
             painter.rect_filled(bar, CornerRadius::same(1), col);
@@ -10468,7 +10718,7 @@ impl App {
         painter.rect_filled(
             Rect::from_center_size(egui::pos2(hx, rect.center().y), Vec2::new(2.0, rect.height())),
             CornerRadius::same(1),
-            TXT,
+            txt(),
         );
         if self.playing || resp.hovered() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
@@ -10536,12 +10786,12 @@ fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
 fn paint_glass_circle(p: &egui::Painter, rect: Rect, hovered: bool) {
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.5;
-    let bg = if hovered {
+    let tint = if hovered {
         Color32::from_rgba_unmultiplied(255, 255, 255, 38)
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 16)
     };
-    p.circle_filled(c, r, bg);
+    p.circle_filled(c, r, tint);
     p.circle_stroke(
         c,
         r - 0.5,
@@ -10563,7 +10813,7 @@ fn paint_round_glyph(
     let col = if active {
         accent()
     } else if hovered {
-        TXT
+        STAGE_TXT
     } else {
         Color32::from_rgb(0xdf, 0xe5, 0xec)
     };
@@ -10587,10 +10837,10 @@ fn paint_transport_btn(
 ) {
     let c = rect.center();
     let sz = rect.width().min(rect.height());
-    let dark = Color32::from_rgb(0x07, 0x0a, 0x0d);
+    let dark = on_accent();
     if primary {
         let col = if hovered {
-            Color32::from_rgb(0x2a, 0xd8, 0x6b)
+            accent_light()
         } else {
             accent()
         };
@@ -10932,9 +11182,9 @@ fn immersive_empty(ui: &mut egui::Ui, hint: &str) {
                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
         );
         ui.add_space(6.0);
-        ui.label(RichText::new("Ничего не играет").size(22.0).strong().color(TXT));
+        ui.label(RichText::new("Ничего не играет").size(22.0).strong().color(STAGE_TXT));
         ui.add_space(4.0);
-        ui.label(RichText::new(hint).size(13.0).color(MUT));
+        ui.label(RichText::new(hint).size(13.0).color(STAGE_MUT));
     });
 }
 
@@ -11186,7 +11436,7 @@ fn paint_tilted_cover(
                 Align2::CENTER_CENTER,
                 letter,
                 FontId::proportional(size * 0.5),
-                MUT,
+                muted(),
             );
         }
     }
@@ -11843,7 +12093,7 @@ fn icon_btn(ui: &mut egui::Ui, size: f32, icon: Icon) -> egui::Response {
 fn github_btn(ui: &mut egui::Ui, size: f32, tex: &egui::TextureHandle) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if ui.is_rect_visible(rect) {
-        let col = if resp.hovered() { TXT } else { MUT };
+        let col = if resp.hovered() { txt() } else { muted() };
         let side = size * 0.82;
         let img = egui::Image::new((tex.id(), Vec2::splat(side))).tint(col);
         img.paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(side)));
@@ -11860,10 +12110,10 @@ fn icon_btn_state(
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let p = ui.painter();
     let c = rect.center();
-    let dark = Color32::from_rgb(0x0a, 0x0c, 0x0f);
+    let dark = on_accent();
     match icon {
         Icon::Play => {
-            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { accent() };
+            let col = if resp.hovered() { accent_light() } else { accent() };
             p.circle_filled(c, size * 0.5, col);
             let r = size * 0.19;
             p.add(egui::Shape::convex_polygon(
@@ -11877,7 +12127,7 @@ fn icon_btn_state(
             ));
         }
         Icon::Pause => {
-            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { accent() };
+            let col = if resp.hovered() { accent_light() } else { accent() };
             p.circle_filled(c, size * 0.5, col);
             let bw = size * 0.11;
             let bh = size * 0.32;
@@ -11896,9 +12146,9 @@ fn icon_btn_state(
             let col = if active {
                 accent()
             } else if resp.hovered() {
-                Color32::WHITE
+                txt()
             } else {
-                MUT
+                muted()
             };
             let r = size * 0.24;
             let w = Stroke::new(1.8_f32, col);
@@ -11933,9 +12183,9 @@ fn icon_btn_state(
             let col = if active {
                 accent()
             } else if resp.hovered() {
-                TXT
+                txt()
             } else {
-                MUT
+                muted()
             };
             let r = size * 0.30;
             let w = Stroke::new(1.7_f32, col);
@@ -11951,9 +12201,9 @@ fn icon_btn_state(
             let col = if active {
                 accent()
             } else if resp.hovered() {
-                TXT
+                txt()
             } else {
-                MUT
+                muted()
             };
             p.text(
                 c,
@@ -11967,9 +12217,9 @@ fn icon_btn_state(
             let col = if active {
                 accent()
             } else if resp.hovered() {
-                TXT
+                txt()
             } else {
-                MUT
+                muted()
             };
             let w = Stroke::new(1.4_f32, col);
             let outer = Rect::from_center_size(c, Vec2::new(size * 0.64, size * 0.50));
@@ -11984,9 +12234,9 @@ fn icon_btn_state(
             let col = if active {
                 accent()
             } else if resp.hovered() {
-                TXT
+                txt()
             } else {
-                MUT
+                muted()
             };
             let w = Stroke::new(1.5_f32, col);
             // монитор
@@ -12030,9 +12280,9 @@ fn icon_btn_state(
             let col = if active {
                 accent()
             } else if resp.hovered() {
-                TXT
+                txt()
             } else {
-                MUT
+                muted()
             };
             // Узкий колокол: купол-дуга, плавно расширяющийся к ободку,
             // сам ободок и маленький язычок.
@@ -12061,7 +12311,7 @@ fn icon_btn_state(
             p.circle_filled(egui::pos2(c.x, rim_y + size * 0.115), size * 0.06, col);
         }
         Icon::Volume(level) => {
-            let col = if resp.hovered() { TXT } else { MUT };
+            let col = if resp.hovered() { txt() } else { muted() };
             let bx = c.x - size * 0.34;
             // корпус динамика
             p.add(egui::Shape::convex_polygon(
@@ -12120,7 +12370,7 @@ fn icon_btn_state(
             }
         }
         Icon::Prev | Icon::Next => {
-            let col = if resp.hovered() { Color32::WHITE } else { MUT };
+            let col = if resp.hovered() { txt() } else { muted() };
             let r = size * 0.22;
             let dir = if matches!(icon, Icon::Next) { -1.0 } else { 1.0 };
             p.add(egui::Shape::convex_polygon(
@@ -12154,14 +12404,14 @@ fn like_btn(ui: &mut egui::Ui, size: f32, liked: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let col = if liked {
         if resp.hovered() {
-            Color32::from_rgb(0x27, 0xd8, 0x72)
+            accent_light()
         } else {
             accent()
         }
     } else if resp.hovered() {
-        TXT
+        txt()
     } else {
-        Color32::from_rgb(0x78, 0x83, 0x91)
+        muted()
     };
     ui.painter().text(
         rect.center(),
@@ -12190,7 +12440,7 @@ fn volume_slider(ui: &mut egui::Ui, vol: &mut u8) -> bool {
         egui::pos2(rect.left(), cy - 2.5),
         egui::pos2(rect.right(), cy + 2.5),
     );
-    p.rect_filled(bar, CornerRadius::same(2), Color32::from_rgb(0x2a, 0x31, 0x3b));
+    p.rect_filled(bar, CornerRadius::same(2), stroke_col());
     let frac = (*vol as f32 / 100.0).clamp(0.0, 1.0);
     let hx = rect.left() + rect.width() * frac;
     if frac > 0.0 {
@@ -12204,18 +12454,14 @@ fn volume_slider(ui: &mut egui::Ui, vol: &mut u8) -> bool {
             if hovered {
                 accent()
             } else {
-                Color32::from_rgb(0x17, 0x9e, 0x46)
+                accent_dim()
             },
         );
     }
     p.circle_filled(
         egui::pos2(hx, cy),
         if hovered { 5.5 } else { 4.0 },
-        if hovered {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(0xd8, 0xdd, 0xe5)
-        },
+        txt(),
     );
     let mut changed = false;
     if resp.dragged() || resp.clicked() {
@@ -12374,7 +12620,7 @@ fn paint_clock(
             Align2::LEFT_TOP,
             time,
             FontId::proportional(time_size),
-            TXT,
+            txt(),
         );
         if with_date {
             p.text(
@@ -12382,7 +12628,7 @@ fn paint_clock(
                 Align2::LEFT_TOP,
                 date,
                 FontId::proportional(date_size),
-                MUT,
+                muted(),
             );
         }
     } else {
@@ -12391,7 +12637,7 @@ fn paint_clock(
             anchor,
             time,
             FontId::proportional(time_size),
-            TXT,
+            txt(),
         );
         if with_date {
             p.text(
@@ -12399,7 +12645,7 @@ fn paint_clock(
                 anchor,
                 date,
                 FontId::proportional(date_size),
-                MUT,
+                muted(),
             );
         }
     }
@@ -12532,7 +12778,7 @@ fn paint_brand(painter: &egui::Painter, rect: egui::Rect, hot: bool) {
     let r = rect.width().min(rect.height()) * 0.5;
     let c = rect.center();
     let green = if hot {
-        Color32::from_rgb(0x25, 0xd2, 0x66)
+        accent_light()
     } else {
         accent()
     };
@@ -12695,7 +12941,7 @@ fn settings_scale_slider(
     ui.label(
         RichText::new(format!("Сейчас: {:.2}×", *val))
             .size(11.5)
-            .color(MUT),
+            .color(muted()),
     );
     ui.add_space(2.0);
     changed
@@ -12705,7 +12951,7 @@ fn settings_scale_slider(
 fn stage_clock_setting_ui(ui: &mut egui::Ui, label: &str, pos: &mut StageClockPos) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(TXT));
+        ui.label(RichText::new(label).size(12.5).color(txt()));
         for p in StageClockPos::all() {
             changed |= ui.radio_value(pos, p, p.label()).changed();
         }
@@ -12727,7 +12973,7 @@ fn backdrop_setting_ui(
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(RichText::new(label).size(12.5).color(TXT));
+        ui.label(RichText::new(label).size(12.5).color(txt()));
         let mut kinds: Vec<BackdropKind> = BackdropKind::all().to_vec();
         for &theme in themes {
             if !kinds.contains(&theme) {
@@ -12766,15 +13012,15 @@ fn backdrop_setting_ui(
         ui.label(
             RichText::new("0% — фон как есть, 100% — как обычно")
                 .size(11.0)
-                .color(MUT),
+                .color(muted()),
         );
     });
     if pref.kind == BackdropKind::Custom {
         ui.horizontal(|ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("Выбрать файл…").size(12.0).color(TXT))
-                        .fill(CARD)
+                    egui::Button::new(RichText::new("Выбрать файл…").size(12.0).color(txt()))
+                        .fill(card())
                         .corner_radius(6),
                 )
                 .on_hover_text("Выбрать изображение PNG или JPEG")
@@ -12794,14 +13040,14 @@ fn backdrop_setting_ui(
                     .unwrap_or_else(|| pref.file.clone())
             };
             if !pref.file.trim().is_empty() {
-                ui.label(RichText::new(name).size(11.5).color(TXT))
+                ui.label(RichText::new(name).size(11.5).color(txt()))
                     .on_hover_text(pref.file.clone());
                 if ui.small_button("Сбросить").clicked() {
                     pref.file.clear();
                     changed = true;
                 }
             } else {
-                ui.label(RichText::new(name).size(11.5).color(MUT));
+                ui.label(RichText::new(name).size(11.5).color(muted()));
             }
         });
         ui.label(
@@ -12809,7 +13055,7 @@ fn backdrop_setting_ui(
                 "PNG или JPEG. Пока файл не выбран или не читается, на фоне остаётся обложка.",
             )
             .size(11.0)
-            .color(MUT),
+            .color(muted()),
         );
     }
     changed
@@ -12844,15 +13090,27 @@ fn style(ctx: &egui::Context) {
 
     let mut style = (*ctx.style()).clone();
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = SIDEBAR;
-    v.extreme_bg_color = Color32::from_rgb(0x1b, 0x20, 0x28);
-    v.override_text_color = Some(TXT);
+    v.panel_fill = bg();
+    v.window_fill = sidebar();
+    v.extreme_bg_color = extreme();
+    v.window_stroke = Stroke::new(1.0_f32, stroke_col());
+    v.override_text_color = Some(txt());
     v.selection.bg_fill = accent();
-    v.widgets.inactive.bg_fill = CARD;
-    v.widgets.hovered.bg_fill = CARD_HOVER;
-    v.widgets.active.bg_fill = CARD_HOVER;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TXT);
+    v.selection.stroke = Stroke::new(1.0_f32, on_accent());
+    v.widgets.inactive.bg_fill = card();
+    v.widgets.hovered.bg_fill = card_hover();
+    v.widgets.active.bg_fill = card_hover();
+    v.widgets.inactive.weak_bg_fill = card();
+    v.widgets.hovered.weak_bg_fill = card_hover();
+    v.widgets.active.weak_bg_fill = card_hover();
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, stroke_col());
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, stroke_col());
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, stroke_col());
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, stroke_col());
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, txt());
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, txt());
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, txt());
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, txt());
     style.visuals = v;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
@@ -12861,6 +13119,16 @@ fn style(ctx: &egui::Context) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Смена основного цвета или акцента перекрашивает и стандартные виджеты egui.
+        let sig = (
+            MAIN_RGB.load(Ordering::Relaxed),
+            ACCENT_RGB.load(Ordering::Relaxed),
+        );
+        if sig != self.theme_sig {
+            self.theme_sig = sig;
+            style(ctx);
+            ctx.request_repaint();
+        }
         // Настройки пишем на диск с небольшой задержкой — при перетаскивании
         // края панели они меняются каждый кадр.
         // Красный кружок (или Alt+F4) прячет окно в трей, а выходит
