@@ -37,8 +37,16 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.14",
+        "0.1.15",
         "сейчас",
+        &[
+            "В настройках, в категории «Витрины и панели», появились отдельные переключатели «Скрывать левую панель на витринах» и «Скрывать верхнюю панель на витринах»: на «Виниле», «Постере» и «Волнах» панели прячутся за край окна и плавно выезжают, когда курсор подходит к левому или верхнему краю (верхняя — вместе с тремя кружками окна).",
+            "Фотография исполнителя на «Постере» теперь того же размера, что и обложка, и оформлена такой же наклонённой карточкой-«полароидом»; при необходимости обложка и фото вместе подстраиваются под ширину окна.",
+        ],
+    ),
+    (
+        "0.1.14",
+        "ранее",
         &[
             "В настройках, в категории «Левая панель», появился переключатель «Скрывать левую и верхнюю панели»: панели прячутся за края окна и плавно выезжают, когда курсор подходит к левому или верхнему краю. Работает во всех разделах, включая витрины.",
             "Часы на витринах («Винил», «Постер», «Волны») теперь без тёмной подложки — только время и дата поверх фона.",
@@ -531,8 +539,12 @@ struct Settings {
     backdrop_dim_poster: f32,
     /// Затемнение фона на «Волнах»: 0 — без затемнения, 1 — как обычно.
     backdrop_dim_waves: f32,
-    /// Скрывать верхнюю панель (поиск и кнопки) на витринах.
+    /// Скрывать верхнюю панель (поиск и кнопки) на витринах: она выезжает
+    /// при наведении курсора на верхний край окна.
     hide_top_stage: bool,
+    /// Скрывать левую панель на витринах: она выезжает при наведении
+    /// курсора на левый край окна.
+    hide_left_stage: bool,
     /// Скрывать правую панель (очередь, недавнее, текст) на витринах.
     hide_right_stage: bool,
     /// Скрывать верхнюю и левую панели: они выезжают при наведении
@@ -591,6 +603,7 @@ impl Default for Settings {
             backdrop_dim_poster: 1.0,
             backdrop_dim_waves: 1.0,
             hide_top_stage: false,
+            hide_left_stage: false,
             hide_right_stage: false,
             hide_side_panels: false,
             clock_vinyl: StageClockPos::TopRight,
@@ -2804,9 +2817,15 @@ impl App {
                 });
         }
 
-        // Автоскрытие верхней и левой панелей: спрятаны, пока курсор не
-        // подойдёт к левому или верхнему краю окна. Пока идёт перетаскивание
-        // или открыто меню, панели не закрываются.
+        let stage = is_stage(&self.view);
+        // Автоскрытие панелей: общий переключатель («Скрывать левую и
+        // верхнюю панели») или отдельные переключатели для витрин. Спрятанные
+        // панели плавно выезжают, когда курсор подходит к их краю. Пока идёт
+        // перетаскивание или открыто меню, панели не закрываются.
+        let auto_left = self.settings.hide_side_panels
+            || (stage && self.settings.hide_left_stage);
+        let auto_top = self.settings.hide_side_panels
+            || (stage && self.settings.hide_top_stage);
         let screen = ctx.screen_rect();
         let ptr = ctx.input(|i| i.pointer.hover_pos());
         let busy = ctx.input(|i| i.pointer.any_down())
@@ -2818,14 +2837,15 @@ impl App {
             || self.pl_menu.is_some()
             || self.pl_delete.is_some();
         let full_side_w = self.settings.sidebar_w.clamp(96.0, 460.0);
-        let auto_panels = self.settings.hide_side_panels;
-        if auto_panels {
+        let top_visible_h = if auto_top { self.top_h_anim } else { 62.0 };
+        if auto_left {
             let near_left = ptr
                 .map(|p| p.x <= screen.left() + 8.0)
                 .unwrap_or(false);
             let inside_side = ptr
                 .map(|p| {
                     p.x <= screen.left() + full_side_w + 2.0
+                        && p.y >= screen.top() + top_visible_h
                         && p.y <= screen.bottom() - self.bar_h + 2.0
                 })
                 .unwrap_or(false);
@@ -2834,6 +2854,10 @@ impl App {
             } else if !busy {
                 self.side_open = false;
             }
+        } else {
+            self.side_open = true;
+        }
+        if auto_top {
             let top_left = screen.left() + self.side_w_anim - 2.0;
             let near_top = ptr
                 .map(|p| p.y <= screen.top() + 8.0 && p.x >= top_left)
@@ -2847,7 +2871,6 @@ impl App {
                 self.top_open = false;
             }
         } else {
-            self.side_open = true;
             self.top_open = true;
         }
         let dt = ctx.input(|i| i.stable_dt.min(0.1));
@@ -2873,12 +2896,14 @@ impl App {
 
         // Левую панель можно тянуть за правый край: узкая — только обложки,
         // широкая — обложки с названиями. В узком режиме отступы меньше,
-        // чтобы обложки были крупнее.
+        // чтобы обложки были крупнее. Пока панель выезжает или уезжает,
+        // ширина задаётся анимацией.
         let compact_side = self.settings.compact_side || self.settings.sidebar_w < 165.0;
         let margin_x = if compact_side { 6 } else { 14 };
         if self.side_w_anim > 1.0 {
-            let fully_shown = !auto_panels
-                || (self.side_open && self.side_w_anim >= full_side_w - 0.5);
+            let fully_shown = self.side_open
+                && (self.side_w_anim - full_side_w).abs() <= 0.5
+                && self.side_w_anim >= 96.0;
             let mut panel = egui::SidePanel::left("side").frame(
                 egui::Frame::NONE
                     .fill(SIDEBAR)
@@ -2890,7 +2915,9 @@ impl App {
                     .default_width(full_side_w)
                     .width_range(96.0..=460.0);
             } else {
-                panel = panel.resizable(false).exact_width(self.side_w_anim);
+                panel = panel
+                    .resizable(false)
+                    .exact_width(self.side_w_anim.max(1.0));
             }
             let side = panel.show(ctx, |ui| self.sidebar(ui));
             if fully_shown {
@@ -2899,39 +2926,31 @@ impl App {
                     self.settings.sidebar_w = w;
                     self.settings_dirty = Some(Instant::now());
                 }
-                self.side_w_anim = self.settings.sidebar_w.clamp(96.0, 460.0);
+                self.side_w_anim = w.clamp(96.0, 460.0);
             }
         }
 
-        // Верхнюю панель с поиском на витринах можно скрыть совсем.
-        // При включённом автоскрытии панелей она прячется за верхний край
-        // и выезжает, когда курсор подходит к верху окна.
-        let hide_topbar = stage && self.settings.hide_top_stage && !auto_panels;
-        if auto_panels {
-            if self.top_h_anim > 1.0 {
-                egui::TopBottomPanel::top("top")
-                    .exact_height(self.top_h_anim)
-                    .frame(egui::Frame::NONE.fill(SIDEBAR))
-                    .show(ctx, |ui| {
-                        let panel = ui.max_rect();
-                        let full = Rect::from_min_size(
-                            panel.left_top(),
-                            Vec2::new(panel.width(), 62.0),
-                        );
-                        let inner = full.shrink2(Vec2::new(24.0, 12.0));
-                        ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .max_rect(inner)
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                            |ui| self.topbar(ui),
-                        );
-                    });
-            }
-        } else if !hide_topbar {
+        // Верхняя панель прячется за верхний край и выезжает, когда курсор
+        // подходит к верху окна. Содержимое всегда раскладывается в полную
+        // высоту 62 — при анимации панель просто уезжает за верхний край.
+        if self.top_h_anim > 1.0 {
             egui::TopBottomPanel::top("top")
-                .exact_height(62.0)
-                .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(24, 12)))
-                .show(ctx, |ui| self.topbar(ui));
+                .exact_height(self.top_h_anim)
+                .frame(egui::Frame::NONE.fill(SIDEBAR))
+                .show(ctx, |ui| {
+                    let panel = ui.max_rect();
+                    let full = Rect::from_min_size(
+                        panel.left_top(),
+                        Vec2::new(panel.width(), 62.0),
+                    );
+                    let inner = full.shrink2(Vec2::new(24.0, 12.0));
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(inner)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                        |ui| self.topbar(ui),
+                    );
+                });
         }
 
         if self.device_id.is_none() {
@@ -3083,64 +3102,6 @@ impl App {
                     }
                 }
 
-                // Если верхняя панель на витрине скрыта, три кружка окна
-                // рисуем сами — иначе закрыть окно было бы нечем.
-                if is_stage(&self.view)
-                    && self.settings.hide_top_stage
-                    && !self.settings.hide_side_panels
-                {
-                    let a = self.title_alpha.clamp(0.0, 1.0);
-                    if a > 0.01 {
-                        let tint = |c: egui::Color32| {
-                            egui::Color32::from_rgba_unmultiplied(
-                                c.r(),
-                                c.g(),
-                                c.b(),
-                                (255.0 * a) as u8,
-                            )
-                        };
-                        let glyph_col = egui::Color32::from_rgba_unmultiplied(
-                            0x3a,
-                            0x22,
-                            0x1e,
-                            (200.0 * a) as u8,
-                        );
-                        let dots = [
-                            (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "–"),
-                            (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "+"),
-                            (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
-                        ];
-                        for (i, (col, glyph)) in dots.iter().enumerate() {
-                            let center = egui::pos2(
-                                screen.right() - 16.0 - (2 - i) as f32 * 20.0,
-                                screen.top() + 16.0,
-                            );
-                            let rect = Rect::from_center_size(center, Vec2::splat(18.0));
-                            let resp = ui.interact(
-                                rect,
-                                egui::Id::new(("traffic_chrome", i)),
-                                Sense::click(),
-                            );
-                            ui.painter().circle_filled(center, 6.0, tint(*col));
-                            if resp.hovered() {
-                                ui.painter().text(
-                                    center,
-                                    Align2::CENTER_CENTER,
-                                    glyph,
-                                    FontId::proportional(11.0),
-                                    glyph_col,
-                                );
-                            }
-                            if resp.clicked() {
-                                ui.ctx().send_viewport_cmd(match i {
-                                    0 => egui::ViewportCommand::Minimized(true),
-                                    1 => egui::ViewportCommand::Maximized(!maximized),
-                                    _ => egui::ViewportCommand::Close,
-                                });
-                            }
-                        }
-                    }
-                }
             });
     }
 
@@ -5746,12 +5707,7 @@ impl App {
     fn screen_tabs(&mut self, ui: &mut egui::Ui, active: View) {
         let clock_right = self.settings.clock
             && self.stage_clock_pos(&active) == StageClockPos::TopRight;
-        let dots_reserve = if self.settings.hide_top_stage && !self.settings.hide_side_panels {
-            76.0
-        } else {
-            0.0
-        };
-        let clock_w = 146.0 * self.settings.clock_scale.clamp(0.6, 1.8) + 8.0 + dots_reserve;
+        let clock_w = 146.0 * self.settings.clock_scale.clamp(0.6, 1.8) + 8.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (label, v) in [
@@ -5849,11 +5805,6 @@ impl App {
         let cw = 146.0 * cs;
         let ch = 42.0 * cs;
         let top_y = area.top() + 2.0;
-        let dots_reserve = if self.settings.hide_top_stage && !self.settings.hide_side_panels {
-            76.0
-        } else {
-            0.0
-        };
         // Нижние углы на «Постере» и «Волнах» заняты управлением —
         // поднимаем часы над ним, чтобы не закрывать кнопки.
         let bottom_reserve = match (view, pos) {
@@ -5898,7 +5849,7 @@ impl App {
                 // опускаем часы ниже, чтобы не перекрывать их.
                 let crowded = area.width() < 700.0;
                 (
-                    area.right() - cw - 2.0 - dots_reserve,
+                    area.right() - cw - 2.0,
                     if crowded { area.top() + 36.0 } else { top_y },
                 )
             }
@@ -6522,8 +6473,8 @@ impl App {
         let p = ui.painter().clone();
 
         let show_cover = w > 640.0;
-        // На широком окне справа от обложки появляется ещё и круглая
-        // фотография исполнителя — его аватарка.
+        // На широком окне рядом с обложкой появляется ещё и квадратная
+        // фотография исполнителя в том же стиле и того же размера.
         let show_artist = show_cover && w >= 920.0;
         let artist_tex = if show_artist {
             if let Some(u) = self.artist_art_url(&t) {
@@ -6557,42 +6508,44 @@ impl App {
             if cover_left { dark } else { clear },
         );
 
-        let cover_sz = (h * 0.50).min(w * 0.30).clamp(170.0, 300.0);
-        let artist_sz = if show_artist {
-            (cover_sz * 0.42).clamp(78.0, 132.0)
+        let edge = 14.0;
+        let gap = 16.0;
+        // С фотографией исполнителя того же размера обе карточки должны
+        // поместиться рядом с текстом, поэтому обложку дополнительно
+        // ограничиваем шириной свободной части экрана.
+        let cover_sz = if show_artist {
+            let zone = w - text_w - edge * 2.0 - gap;
+            (h * 0.50).min(zone / 2.4).clamp(110.0, 300.0)
         } else {
-            0.0
+            (h * 0.50).min(w * 0.30).clamp(170.0, 300.0)
         };
+        let artist_sz = if show_artist { cover_sz } else { 0.0 };
         if show_cover {
-            let edge = 14.0;
-            let gap = 16.0;
+            let row_y = area.top() + h * 0.46;
+            // «Полароид» с наклоном занимает примерно 0.6·size в каждую
+            // сторону от центра, поэтому у края окна отступаем на столько.
+            let artist_x = if cover_left {
+                area.left() + edge + artist_sz * 0.60
+            } else {
+                area.right() - edge - artist_sz * 0.60
+            };
             let artist_pos = if show_artist {
-                if cover_left {
-                    Some(egui::pos2(
-                        area.left() + edge + artist_sz * 0.5,
-                        area.top() + h * 0.46,
-                    ))
-                } else {
-                    Some(egui::pos2(
-                        area.right() - edge - artist_sz * 0.5,
-                        area.top() + h * 0.46,
-                    ))
-                }
+                Some(egui::pos2(artist_x, row_y))
             } else {
                 None
             };
             let cover_x = if show_artist {
                 if cover_left {
-                    area.left() + edge + artist_sz + gap + cover_sz * 0.60
+                    artist_x + artist_sz * 0.60 + gap + cover_sz * 0.60
                 } else {
-                    area.right() - edge - artist_sz - gap - cover_sz * 0.60
+                    artist_x - artist_sz * 0.60 - gap - cover_sz * 0.60
                 }
             } else if cover_left {
                 area.left() + cover_sz * 0.60 + 10.0
             } else {
                 area.right() - cover_sz * 0.60 - 10.0
             };
-            let center = egui::pos2(cover_x, area.top() + h * 0.46);
+            let center = egui::pos2(cover_x, row_y);
             paint_tilted_cover(
                 &p,
                 center,
@@ -6607,13 +6560,13 @@ impl App {
                     .and_then(|(name, _)| name.chars().next())
                     .map(|c| c.to_string())
                     .unwrap_or_default();
-                // Фото исполнителя — такой же «полароид», как обложка,
-                // только меньше и наклонено в другую сторону.
+                // Фото исполнителя — такой же «полароид» и того же размера,
+                // как обложка, только наклонено в другую сторону.
                 paint_tilted_cover(
                     &p,
                     ac,
                     artist_sz,
-                    if cover_left { -0.07 } else { 0.07 },
+                    if cover_left { -0.075 } else { 0.075 },
                     artist_tex,
                     &a_letter,
                 );
@@ -7572,12 +7525,24 @@ impl App {
                                     );
                                     changed |= ui
                                         .checkbox(
+                                            &mut s.hide_left_stage,
+                                            "Скрывать левую панель на витринах",
+                                        )
+                                        .on_hover_text(
+                                            "На «Виниле», «Постере» и «Волнах» левая панель прячется \
+                                             за левый край окна и плавно выезжает, когда курсор \
+                                             подходит к левому краю.",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
                                             &mut s.hide_top_stage,
                                             "Скрывать верхнюю панель на витринах",
                                         )
                                         .on_hover_text(
                                             "На «Виниле», «Постере» и «Волнах» верхняя панель с поиском \
-                                             убирается, а три кружка окна появляются при наведении на верхний край.",
+                                             прячется за верхний край и плавно выезжает вместе с тремя \
+                                             кружками окна, когда курсор подходит к верхнему краю.",
                                         )
                                         .changed();
                                     changed |= ui
