@@ -37,8 +37,21 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.12",
+        "0.1.13",
         "сейчас",
+        &[
+            "Настройки разложены по отдельным категориям: «Обновление», «Воспроизведение», «Витрины и панели», «Винил», «Постер», «Волны», «Фоны витрин», «Текст песен», «Размеры кнопок», «Часы», «Левая панель», «Главная страница», «Плейлисты года», «Устройство вывода», «Аккаунт», «Система» и «О программе».",
+            "Новые ползунки размера текста песен: на «Виниле» (и в правой панели «Текст»), на «Постере» и на «Волнах».",
+            "Новые ползунки размера кнопок: колокольчик, часы, поисковая строка, кнопка «Назад», логотип, «Любимые треки» и «Настройки».",
+            "Верхнюю панель с поиском и правую панель «Очередь / Недавно / Текст» теперь можно скрывать на «Виниле», «Постере» и «Волнах» отдельными переключателями; при скрытой верхней панели три кружка окна появляются при наведении на верхний край.",
+            "Часы на витринах перенесены на сам экран: для «Винила», «Постера» и «Волн» выбирается своё место — сверху справа, сверху по центру, снизу справа или снизу слева.",
+            "На «Постере» при широком окне справа от обложки появляется круглая фотография исполнителя (пока фото грузится — буква имени).",
+            "Затемнение фона на «Виниле» и «Постере» привязано к общему ползунку «Затемнение фона»: при 0% исчезают и нижний, и левый градиенты под текстом.",
+        ],
+    ),
+    (
+        "0.1.12",
+        "ранее",
         &[
             "В настройках фона витрин появились тематические фоны, которые рисуются без картинок: у «Винила» — «Дерево (проигрыватель)» и «Тёмное дерево» (корпус проигрывателя с досками, волокнами и винтиками), у «Постера» — «Доска (пробковая)» и «Доска (тёмная)» (доска в рамке с цветными кнопками-пинами), у «Волн» — «Море» и «Море (закат)» (ночное небо с луной или закат с солнцем, дорожка на воде и бегущие волны).",
             "Для «Винила», «Постера» и «Волн» добавлен ползунок «Затемнение фона» (от 0% до 100%): затемняющий градиент можно ослабить или отключить совсем.",
@@ -225,6 +238,110 @@ impl ClockPos {
     }
 }
 
+/// Где на экране-витрине («Винил», «Постер», «Волны») показывать часы.
+/// Для каждой витрины выбирается отдельно в настройках.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum StageClockPos {
+    TopRight,
+    TopCenter,
+    BottomRight,
+    BottomLeft,
+}
+
+impl Default for StageClockPos {
+    fn default() -> Self {
+        StageClockPos::TopRight
+    }
+}
+
+impl StageClockPos {
+    fn label(self) -> &'static str {
+        match self {
+            StageClockPos::TopRight => "Сверху справа",
+            StageClockPos::TopCenter => "Сверху по центру",
+            StageClockPos::BottomRight => "Снизу справа",
+            StageClockPos::BottomLeft => "Снизу слева",
+        }
+    }
+
+    fn all() -> [StageClockPos; 4] {
+        [
+            StageClockPos::TopRight,
+            StageClockPos::TopCenter,
+            StageClockPos::BottomRight,
+            StageClockPos::BottomLeft,
+        ]
+    }
+}
+
+/// Категория настроек: слева список разделов, справа — содержимое выбранного.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsCat {
+    Update,
+    Playback,
+    Stages,
+    Vinyl,
+    Poster,
+    Waves,
+    Backdrops,
+    Lyrics,
+    Buttons,
+    Clock,
+    Sidebar,
+    Home,
+    YearLists,
+    Output,
+    Account,
+    System,
+    About,
+}
+
+impl SettingsCat {
+    fn all() -> [SettingsCat; 17] {
+        [
+            SettingsCat::Update,
+            SettingsCat::Playback,
+            SettingsCat::Stages,
+            SettingsCat::Vinyl,
+            SettingsCat::Poster,
+            SettingsCat::Waves,
+            SettingsCat::Backdrops,
+            SettingsCat::Lyrics,
+            SettingsCat::Buttons,
+            SettingsCat::Clock,
+            SettingsCat::Sidebar,
+            SettingsCat::Home,
+            SettingsCat::YearLists,
+            SettingsCat::Output,
+            SettingsCat::Account,
+            SettingsCat::System,
+            SettingsCat::About,
+        ]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsCat::Update => "Обновление",
+            SettingsCat::Playback => "Воспроизведение",
+            SettingsCat::Stages => "Витрины и панели",
+            SettingsCat::Vinyl => "Винил",
+            SettingsCat::Poster => "Постер",
+            SettingsCat::Waves => "Волны",
+            SettingsCat::Backdrops => "Фоны витрин",
+            SettingsCat::Lyrics => "Текст песен",
+            SettingsCat::Buttons => "Размеры кнопок",
+            SettingsCat::Clock => "Часы",
+            SettingsCat::Sidebar => "Левая панель",
+            SettingsCat::Home => "Главная страница",
+            SettingsCat::YearLists => "Плейлисты года",
+            SettingsCat::Output => "Устройство вывода",
+            SettingsCat::Account => "Аккаунт",
+            SettingsCat::System => "Система",
+            SettingsCat::About => "О программе",
+        }
+    }
+}
+
 /// С какой стороны показывать диск в режиме «Большой диск».
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum DiscSide {
@@ -405,6 +522,27 @@ struct Settings {
     backdrop_dim_poster: f32,
     /// Затемнение фона на «Волнах»: 0 — без затемнения, 1 — как обычно.
     backdrop_dim_waves: f32,
+    /// Скрывать верхнюю панель (поиск и кнопки) на витринах.
+    hide_top_stage: bool,
+    /// Скрывать правую панель (очередь, недавнее, текст) на витринах.
+    hide_right_stage: bool,
+    /// Где показывать часы на каждой витрине.
+    clock_vinyl: StageClockPos,
+    clock_poster: StageClockPos,
+    clock_waves: StageClockPos,
+    /// Размер текста песни: винил и правая панель, «Постер», «Волны».
+    lyrics_scale: f32,
+    lyrics_scale_poster: f32,
+    lyrics_scale_waves: f32,
+    /// Размеры элементов интерфейса: колокольчик, часы, поиск, «назад»,
+    /// логотип, кнопки «Любимые треки» и «Настройки».
+    bell_scale: f32,
+    clock_scale: f32,
+    search_scale: f32,
+    back_scale: f32,
+    logo_scale: f32,
+    nav_liked_scale: f32,
+    nav_settings_scale: f32,
 }
 
 impl Default for Settings {
@@ -440,6 +578,21 @@ impl Default for Settings {
             backdrop_dim_vinyl: 1.0,
             backdrop_dim_poster: 1.0,
             backdrop_dim_waves: 1.0,
+            hide_top_stage: false,
+            hide_right_stage: false,
+            clock_vinyl: StageClockPos::TopRight,
+            clock_poster: StageClockPos::TopRight,
+            clock_waves: StageClockPos::TopRight,
+            lyrics_scale: 1.0,
+            lyrics_scale_poster: 1.0,
+            lyrics_scale_waves: 1.0,
+            bell_scale: 1.0,
+            clock_scale: 1.0,
+            search_scale: 1.0,
+            back_scale: 1.0,
+            logo_scale: 1.0,
+            nav_liked_scale: 1.0,
+            nav_settings_scale: 1.0,
         }
     }
 }
@@ -771,6 +924,8 @@ struct App {
     daily_harvested: bool,
 
     view: View,
+    /// Выбранная категория на странице настроек.
+    settings_cat: SettingsCat,
     /// История переходов для кнопки «назад».
     history: Vec<View>,
     /// Загруженная страница исполнителя (шапка, топ, релизы).
@@ -961,6 +1116,7 @@ impl App {
             home_sections: Vec::new(),
             daily_harvested: false,
             view: View::Home,
+            settings_cat: SettingsCat::Update,
             history: Vec::new(),
             artist: None,
             album_release: None,
@@ -2628,11 +2784,15 @@ impl App {
             self.settings_dirty = Some(Instant::now());
         }
 
-        // Верхняя панель с поиском — как и раньше, всегда на месте.
-        egui::TopBottomPanel::top("top")
-            .exact_height(62.0)
-            .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(24, 12)))
-            .show(ctx, |ui| self.topbar(ui));
+        // Верхнюю панель с поиском на витринах можно скрыть совсем.
+        // Тогда три кружка окна рисуются запасным слоем в `window_chrome`.
+        let hide_topbar = stage && self.settings.hide_top_stage;
+        if !hide_topbar {
+            egui::TopBottomPanel::top("top")
+                .exact_height(62.0)
+                .frame(egui::Frame::NONE.fill(SIDEBAR).inner_margin(egui::Margin::symmetric(24, 12)))
+                .show(ctx, |ui| self.topbar(ui));
+        }
 
         if self.device_id.is_none() {
             egui::TopBottomPanel::top("notice")
@@ -2666,7 +2826,7 @@ impl App {
                 });
         }
 
-        if self.queue_open {
+        if self.queue_open && !(stage && self.settings.hide_right_stage) {
             egui::SidePanel::right("queue")
                 .exact_width(318.0)
                 .resizable(false)
@@ -2779,6 +2939,62 @@ impl App {
                         if resp.drag_started() {
                             ui.ctx()
                                 .send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                        }
+                    }
+                }
+
+                // Если верхняя панель на витрине скрыта, три кружка окна
+                // рисуем сами — иначе закрыть окно было бы нечем.
+                if is_stage(&self.view) && self.settings.hide_top_stage {
+                    let a = self.title_alpha.clamp(0.0, 1.0);
+                    if a > 0.01 {
+                        let tint = |c: egui::Color32| {
+                            egui::Color32::from_rgba_unmultiplied(
+                                c.r(),
+                                c.g(),
+                                c.b(),
+                                (255.0 * a) as u8,
+                            )
+                        };
+                        let glyph_col = egui::Color32::from_rgba_unmultiplied(
+                            0x3a,
+                            0x22,
+                            0x1e,
+                            (200.0 * a) as u8,
+                        );
+                        let dots = [
+                            (egui::Color32::from_rgb(0x28, 0xc8, 0x40), "–"),
+                            (egui::Color32::from_rgb(0xfe, 0xbc, 0x2e), "+"),
+                            (egui::Color32::from_rgb(0xff, 0x5f, 0x57), "×"),
+                        ];
+                        for (i, (col, glyph)) in dots.iter().enumerate() {
+                            let center = egui::pos2(
+                                screen.right() - 16.0 - (2 - i) as f32 * 20.0,
+                                screen.top() + 16.0,
+                            );
+                            let rect = Rect::from_center_size(center, Vec2::splat(18.0));
+                            let resp = ui.interact(
+                                rect,
+                                egui::Id::new(("traffic_chrome", i)),
+                                Sense::click(),
+                            );
+                            ui.painter().circle_filled(center, 6.0, tint(*col));
+                            if resp.hovered() {
+                                ui.painter().text(
+                                    center,
+                                    Align2::CENTER_CENTER,
+                                    glyph,
+                                    FontId::proportional(11.0),
+                                    glyph_col,
+                                );
+                            }
+                            if resp.clicked() {
+                                ui.ctx().send_viewport_cmd(match i {
+                                    0 => egui::ViewportCommand::Minimized(true),
+                                    1 => egui::ViewportCommand::Maximized(!maximized),
+                                    _ => egui::ViewportCommand::Close,
+                                });
+                            }
                         }
                     }
                 }
@@ -3884,11 +4100,15 @@ impl App {
         // Пустые места панели тоже тащат окно (виджеты поверх получают клик первыми).
         self.drag_window(ui, "top_drag");
         ui.horizontal(|ui| {
+            let back_scale = self.settings.back_scale.clamp(0.6, 1.8);
             if !self.history.is_empty() {
-                let back = egui::Button::new(RichText::new("←").size(16.0).color(TXT))
-                    .fill(CARD)
-                    .corner_radius(8)
-                    .min_size(Vec2::new(34.0, 34.0));
+                let back_sz = 34.0 * back_scale;
+                let back = egui::Button::new(
+                    RichText::new("←").size(16.0 * back_scale).color(TXT),
+                )
+                .fill(CARD)
+                .corner_radius(8)
+                .min_size(Vec2::splat(back_sz));
                 if ui
                     .add(back)
                     .on_hover_text("Назад")
@@ -3896,25 +4116,37 @@ impl App {
                 {
                     self.go_back();
                 }
-                ui.add_space(8.0);
+                ui.add_space(8.0 * back_scale);
             }
             ui.add_space(2.0);
-            let clock_here =
-                self.settings.clock && self.settings.clock_pos == ClockPos::TopRight;
+            let stage = is_stage(&self.view);
+            let clock_scale = self.settings.clock_scale.clamp(0.6, 1.8);
+            // На витринах часы живут на самом экране, в верхней панели не дублируем.
+            let clock_here = self.settings.clock
+                && self.settings.clock_pos == ClockPos::TopRight
+                && !stage;
             // Справа живут кружки окна и часы с именем — оставляем для них место.
             let upd_pill = matches!(
                 self.upd_state,
                 UpdState::Available(_) | UpdState::Downloading(_) | UpdState::Ready(..)
             );
-            let reserve = (if clock_here { 340.0 } else { 220.0 })
+            let clock_reserve = if clock_here {
+                150.0 * clock_scale + 190.0
+            } else {
+                220.0
+            };
+            let reserve = clock_reserve
                 + 84.0
                 + 44.0
                 + if upd_pill { 170.0 } else { 0.0 };
+            let search_scale = self.settings.search_scale.clamp(0.6, 1.8);
+            let search_h = 36.0 * search_scale;
             let resp = ui.add_sized(
-                [(ui.available_width() - reserve).max(120.0), 36.0],
+                [(ui.available_width() - reserve).max(120.0), search_h],
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("Поиск треков…")
-                    .margin(Vec2::new(12.0, 9.0)),
+                    .font(FontId::proportional(14.0 * search_scale))
+                    .margin(Vec2::new(12.0 * search_scale, 8.0 * search_scale)),
             );
             if resp.changed() {
                 // Не дёргаем Spotify на каждую букву — ищем, когда ввод затих.
@@ -3980,9 +4212,19 @@ impl App {
                 }
                 ui.add_space(6.0);
                 if clock_here {
-                    let (r, _) =
-                        ui.allocate_exact_size(Vec2::new(128.0, 36.0), Sense::hover());
-                    paint_clock(ui.painter(), r, egui::Align::Max, 17.0, 9.5, false, true);
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(128.0 * clock_scale, 36.0 * clock_scale),
+                        Sense::hover(),
+                    );
+                    paint_clock(
+                        ui.painter(),
+                        r,
+                        egui::Align::Max,
+                        17.0 * clock_scale,
+                        9.5 * clock_scale,
+                        false,
+                        true,
+                    );
                     ui.add_space(10.0);
                 }
                 ui.label(RichText::new(&self.profile.name).size(13.0).color(MUT));
@@ -4017,7 +4259,8 @@ impl App {
                 }
                 // Звоночек: новые релизы. Страница «Что нового» переехала
                 // вниз настроек.
-                let bell = icon_btn_state(ui, 30.0, Icon::Bell, self.bell_open)
+                let bell_sz = 30.0 * self.settings.bell_scale.clamp(0.6, 1.8);
+                let bell = icon_btn_state(ui, bell_sz, Icon::Bell, self.bell_open)
                     .on_hover_text("Новые релизы");
                 self.bell_btn_rect = Some(bell.rect);
                 if bell.clicked() {
@@ -4056,10 +4299,13 @@ impl App {
         ui.add_space(12.0);
         // Логотип кликабелен по всей ширине строки и возвращает на главную.
         // В узком режиме прячем подпись только тогда, когда она реально не влезает.
-        let (logo_rect, logo) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
-        let icon_sz = 34.0;
-        let show_text = !(compact && ui.available_width() < 120.0);
+        let logo_scale = self.settings.logo_scale.clamp(0.6, 1.8);
+        let (logo_rect, logo) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 38.0 * logo_scale),
+            Sense::click(),
+        );
+        let icon_sz = 34.0 * logo_scale;
+        let show_text = !(compact && ui.available_width() < 120.0 * logo_scale);
         let icon_left = if show_text {
             logo_rect.left()
         } else {
@@ -4072,10 +4318,10 @@ impl App {
         paint_brand(ui.painter(), icon_rect, logo.hovered());
         if show_text {
             ui.painter().text(
-                egui::pos2(icon_rect.right() + 8.0, logo_rect.center().y),
+                egui::pos2(icon_rect.right() + 8.0 * logo_scale, logo_rect.center().y),
                 Align2::LEFT_CENTER,
                 "spotylite",
-                FontId::proportional(19.0),
+                FontId::proportional(19.0 * logo_scale),
                 if logo.hovered() { TXT } else { ACCENT },
             );
         }
@@ -4088,14 +4334,16 @@ impl App {
         }
         ui.add_space(14.0);
 
+        let nav_liked_scale = self.settings.nav_liked_scale.clamp(0.6, 1.8);
+        let nav_settings_scale = self.settings.nav_settings_scale.clamp(0.6, 1.8);
         let nav_items = [
-            ("♥", "Любимые треки", View::Liked),
-            ("⚙", "Настройки", View::Settings),
+            ("♥", "Любимые треки", View::Liked, nav_liked_scale),
+            ("⚙", "Настройки", View::Settings, nav_settings_scale),
         ];
-        for (icon, text, target) in nav_items {
+        for (icon, text, target, sc) in nav_items {
             let active = self.view == target;
             let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(ui.available_width(), 38.0),
+                Vec2::new(ui.available_width(), 38.0 * sc),
                 Sense::click(),
             );
             let p = ui.painter();
@@ -4105,35 +4353,27 @@ impl App {
                 p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x13, 0x16, 0x1c));
             }
             let col = if active { TXT } else { MUT };
-            let icon_rect = if compact {
-                Rect::from_center_size(rect.center(), Vec2::splat(17.0))
-            } else {
-                Rect::from_center_size(
-                    egui::pos2(rect.left() + 21.0, rect.center().y),
-                    Vec2::splat(17.0),
-                )
-            };
             if compact {
                 p.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     icon,
-                    FontId::proportional(16.0),
+                    FontId::proportional(16.0 * sc),
                     col,
                 );
             } else {
                 p.text(
-                    icon_rect.center(),
+                    egui::pos2(rect.left() + 21.0 * sc, rect.center().y),
                     Align2::CENTER_CENTER,
                     icon,
-                    FontId::proportional(15.0),
+                    FontId::proportional(15.0 * sc),
                     col,
                 );
                 p.text(
-                    egui::pos2(rect.left() + 40.0, rect.center().y),
+                    egui::pos2(rect.left() + 40.0 * sc, rect.center().y),
                     Align2::LEFT_CENTER,
                     text,
-                    FontId::proportional(14.0),
+                    FontId::proportional(14.0 * sc),
                     col,
                 );
             }
@@ -5361,6 +5601,14 @@ impl App {
 
     /// Переключатель экранов «витрины»: Винил · Постер · Волны.
     fn screen_tabs(&mut self, ui: &mut egui::Ui, active: View) {
+        let clock_right = self.settings.clock
+            && self.stage_clock_pos(&active) == StageClockPos::TopRight;
+        let dots_reserve = if self.settings.hide_top_stage {
+            76.0
+        } else {
+            0.0
+        };
+        let clock_w = 146.0 * self.settings.clock_scale.clamp(0.6, 1.8) + 8.0 + dots_reserve;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (label, v) in [
@@ -5394,6 +5642,10 @@ impl App {
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
+                        if clock_right {
+                            // Справа сверху на «Виниле» живут часы — оставляем им место.
+                            ui.add_space(clock_w);
+                        }
                         let on = self.settings.vinyl_big;
                         let col = if on {
                             Color32::from_rgb(0x07, 0x0a, 0x0d)
@@ -5427,6 +5679,120 @@ impl App {
                 );
             }
         });
+    }
+
+    /// Где показывать часы на конкретной витрине.
+    fn stage_clock_pos(&self, view: &View) -> StageClockPos {
+        match view {
+            View::NowPlaying => self.settings.clock_vinyl,
+            View::Poster => self.settings.clock_poster,
+            View::Waves => self.settings.clock_waves,
+            _ => StageClockPos::TopRight,
+        }
+    }
+
+    /// Часы поверх экрана-витрины в месте, выбранном для этой витрины.
+    /// Рисуются на переднем слое, чтобы не зависеть от прокрутки содержимого.
+    fn stage_clock(&self, ui: &egui::Ui, view: View) {
+        if !self.settings.clock {
+            return;
+        }
+        let pos = self.stage_clock_pos(&view);
+        if !is_stage(&view) {
+            return;
+        }
+        let area = ui.max_rect();
+        let cs = self.settings.clock_scale.clamp(0.6, 1.8);
+        let cw = 146.0 * cs;
+        let ch = 42.0 * cs;
+        let top_y = area.top() + 2.0;
+        let dots_reserve = if self.settings.hide_top_stage {
+            76.0
+        } else {
+            0.0
+        };
+        // Нижние углы на «Постере» и «Волнах» заняты управлением —
+        // поднимаем часы над ним, чтобы не закрывать кнопки.
+        let bottom_reserve = match (view, pos) {
+            (View::Poster, StageClockPos::BottomLeft | StageClockPos::BottomRight) => {
+                let pvc = self.settings.poster_controls_scale.clamp(0.5, 2.0);
+                let ctrl_h = if self.settings.auto_hide_bar {
+                    146.0 * pvc
+                } else {
+                    96.0 * pvc
+                };
+                if area.width() > 640.0 {
+                    let cover_left = self.settings.poster_cover_side == DiscSide::Left;
+                    let hits_ctrl = match pos {
+                        StageClockPos::BottomLeft => !cover_left,
+                        StageClockPos::BottomRight => cover_left,
+                        _ => false,
+                    };
+                    if hits_ctrl { ctrl_h + 28.0 } else { 0.0 }
+                } else {
+                    ctrl_h + 28.0
+                }
+            }
+            (View::Waves, StageClockPos::BottomRight) => {
+                if area.width() >= 600.0 && area.height() >= 300.0 {
+                    let vc = self.settings.waves_controls_scale.clamp(0.5, 2.0);
+                    let extra = if self.settings.auto_hide_bar {
+                        44.0 * vc
+                    } else {
+                        0.0
+                    };
+                    118.0 * vc + extra + 10.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+        let bottom_y = area.bottom() - ch - 2.0 - bottom_reserve;
+        let (x, y) = match pos {
+            StageClockPos::TopRight => {
+                // На узком окне вкладки витрин занимают всю верхнюю строку —
+                // опускаем часы ниже, чтобы не перекрывать их.
+                let crowded = area.width() < 700.0;
+                (
+                    area.right() - cw - 2.0 - dots_reserve,
+                    if crowded { area.top() + 36.0 } else { top_y },
+                )
+            }
+            StageClockPos::TopCenter => {
+                // На узком окне вкладки витрин занимают центр — опускаем часы ниже.
+                let crowded = area.width() < 760.0;
+                (
+                    area.center().x - cw * 0.5,
+                    if crowded { area.top() + 36.0 } else { top_y },
+                )
+            }
+            StageClockPos::BottomRight => (area.right() - cw - 2.0, bottom_y),
+            StageClockPos::BottomLeft => (area.left() + 2.0, bottom_y),
+        };
+        let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cw, ch));
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("stage_clock"));
+        let p = ui.ctx().layer_painter(layer);
+        let radius = CornerRadius::same((ch * 0.5).clamp(8.0, 22.0) as u8);
+        // Полупрозрачная подложка, чтобы часы читались на любом фоне.
+        p.rect_filled(
+            rect,
+            radius,
+            Color32::from_rgba_unmultiplied(0x0b, 0x0d, 0x11, 200),
+        );
+        p.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            egui::StrokeKind::Inside,
+        );
+        let halign = match pos {
+            StageClockPos::TopRight | StageClockPos::BottomRight => egui::Align::Max,
+            StageClockPos::TopCenter => egui::Align::Center,
+            StageClockPos::BottomLeft => egui::Align::Min,
+        };
+        let inner = rect.shrink2(Vec2::new(14.0 * cs, 3.0 * cs));
+        paint_clock(&p, inner, halign, 19.0 * cs, 9.0 * cs, false, true);
     }
 
     /// Открыть исполнителя из имени под треком.
@@ -5755,12 +6121,14 @@ impl App {
     /// Текст песни на «Виниле» — без рамки и карточки, единым блоком
     /// с остальным содержимым экрана.
     fn vinyl_lyrics_card(&mut self, ui: &mut egui::Ui, k: f32) {
-        self.lyrics_header(ui, k);
-        ui.add_space(6.0 * k);
+        // Размер текста песни на «Виниле» регулируется отдельным ползунком.
+        let z = k * self.settings.lyrics_scale.clamp(0.5, 2.5);
+        self.lyrics_header(ui, z);
+        ui.add_space(6.0 * z);
         ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 196.0 * k),
+            Vec2::new(ui.available_width(), 196.0 * z),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| self.lyrics_body(ui, Color32::TRANSPARENT, "np_lyrics", k),
+            |ui| self.lyrics_body(ui, Color32::TRANSPARENT, "np_lyrics", z),
         );
     }
 
@@ -5810,6 +6178,7 @@ impl App {
                 ui,
                 "Включи трек — и обложка превратится в крутящийся винил.",
             );
+            self.stage_clock(ui, View::NowPlaying);
             return;
         };
         let cover_url = t.image_big.clone().or_else(|| t.image.clone());
@@ -5982,6 +6351,7 @@ impl App {
                 self.navigate(View::Album(aid, t.album.clone()));
             }
         }
+        self.stage_clock(ui, View::NowPlaying);
     }
 
     /// «Постер»: крупная типографика слева, наклонённая карточка обложки
@@ -5994,6 +6364,7 @@ impl App {
             self.stage_backdrop_opt(ui, None, &pref, 150, dim);
             self.screen_tabs(ui, View::Poster);
             immersive_empty(ui, "Включи трек — и здесь появится постер.");
+            self.stage_clock(ui, View::Poster);
             return;
         };
         let cover_url = t.image_big.clone().or_else(|| t.image.clone());
@@ -6020,15 +6391,34 @@ impl App {
         let p = ui.painter().clone();
 
         let show_cover = w > 640.0;
+        // На широком окне справа от обложки появляется ещё и круглая
+        // фотография исполнителя — его аватарка.
+        let show_artist = show_cover && w >= 920.0;
+        let artist_tex = if show_artist {
+            if let Some(u) = self.artist_art_url(&t) {
+                self.want_image(Some(u.clone()));
+                self.tex(&u).map(|t| t.id())
+            } else {
+                self.want_artist_art(&t);
+                None
+            }
+        } else {
+            None
+        };
         let cover_left = show_cover && self.settings.poster_cover_side == DiscSide::Left;
         let vc = self.settings.poster_controls_scale.clamp(0.5, 2.0);
-        let text_w = if show_cover { w * 0.60 } else { w - 10.0 };
+        let text_w = if show_artist {
+            w * 0.46
+        } else if show_cover {
+            w * 0.60
+        } else {
+            w - 10.0
+        };
         let text_x = if cover_left { area.right() - text_w } else { area.left() };
         // Под текстом — мягкое затемнение, чтобы буквы не спорили с фоном.
-        let (dark, clear) = (
-            Color32::from_rgba_unmultiplied(7, 9, 12, 150),
-            Color32::from_rgba_unmultiplied(7, 9, 12, 0),
-        );
+        // Сила затемнения привязана к общему ползунку «Затемнение фона».
+        let dark = Color32::from_rgba_unmultiplied(7, 9, 12, (150.0 * dim) as u8);
+        let clear = Color32::from_rgba_unmultiplied(7, 9, 12, 0);
         paint_hgrad(
             &p,
             Rect::from_min_size(egui::pos2(text_x, area.top()), Vec2::new(text_w, h)),
@@ -6037,8 +6427,36 @@ impl App {
         );
 
         let cover_sz = (h * 0.50).min(w * 0.30).clamp(170.0, 300.0);
+        let artist_sz = if show_artist {
+            (cover_sz * 0.42).clamp(78.0, 132.0)
+        } else {
+            0.0
+        };
         if show_cover {
-            let cover_x = if cover_left {
+            let edge = 14.0;
+            let gap = 16.0;
+            let artist_pos = if show_artist {
+                if cover_left {
+                    Some(egui::pos2(
+                        area.left() + edge + artist_sz * 0.5,
+                        area.top() + h * 0.46,
+                    ))
+                } else {
+                    Some(egui::pos2(
+                        area.right() - edge - artist_sz * 0.5,
+                        area.top() + h * 0.46,
+                    ))
+                }
+            } else {
+                None
+            };
+            let cover_x = if show_artist {
+                if cover_left {
+                    area.left() + edge + artist_sz + gap + cover_sz * 0.60
+                } else {
+                    area.right() - edge - artist_sz - gap - cover_sz * 0.60
+                }
+            } else if cover_left {
                 area.left() + cover_sz * 0.60 + 10.0
             } else {
                 area.right() - cover_sz * 0.60 - 10.0
@@ -6052,6 +6470,22 @@ impl App {
                 tex_id,
                 &letter,
             );
+            if let Some(ac) = artist_pos {
+                let a_letter: String = artists
+                    .first()
+                    .and_then(|(name, _)| name.chars().next())
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                paint_artist_avatar(&p, ac, artist_sz, artist_tex, &a_letter);
+                let label_y = (ac.y + artist_sz * 0.5 + 17.0).min(area.bottom() - 21.0);
+                p.text(
+                    egui::pos2(ac.x, label_y),
+                    Align2::CENTER_CENTER,
+                    "ИСПОЛНИТЕЛЬ",
+                    FontId::proportional(10.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                );
+            }
             p.text(
                 if cover_left {
                     egui::pos2(area.left() + 14.0, area.bottom() - 10.0)
@@ -6183,19 +6617,20 @@ impl App {
             egui::pos2(text_rect.left(), info_bottom + 10.0),
             egui::pos2(text_rect.right(), ctrl_rect.top() - 8.0),
         );
-        if lyr_rect.height() >= 54.0 {
+        let lz = self.settings.lyrics_scale_poster.clamp(0.5, 2.5);
+        if lyr_rect.height() >= 54.0 * lz {
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(lyr_rect)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    self.lyrics_header(ui, 1.0);
-                    let body_h = (ui.available_height() - 4.0).max(24.0);
+                    ui.spacing_mut().item_spacing.y = 4.0 * lz;
+                    self.lyrics_header(ui, lz);
+                    let body_h = (ui.available_height() - 4.0 * lz).max(24.0 * lz);
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), body_h),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| self.lyrics_body(ui, Color32::TRANSPARENT, "np_lyrics", 1.0),
+                        |ui| self.lyrics_body(ui, Color32::TRANSPARENT, "np_lyrics", lz),
                     );
                 },
             );
@@ -6225,6 +6660,7 @@ impl App {
                 self.navigate(View::Album(aid, t.album.clone()));
             }
         }
+        self.stage_clock(ui, View::Poster);
     }
 
     /// Рисует круговой спектр вокруг винила: свечение, столбики и центр-винил.
@@ -6289,6 +6725,7 @@ impl App {
             self.stage_backdrop_opt(ui, None, &pref, 88, dim);
             self.screen_tabs(ui, View::Waves);
             immersive_empty(ui, "Включи трек — спектр оживёт вокруг обложки.");
+            self.stage_clock(ui, View::Waves);
             return;
         };
         let cover_url = t.image_big.clone().or_else(|| t.image.clone());
@@ -6312,6 +6749,8 @@ impl App {
         let w = area.width();
         let h = area.height();
         let vc = self.settings.waves_controls_scale.clamp(0.5, 2.0);
+        let ls = self.settings.lyrics_scale_waves.clamp(0.5, 2.5);
+        let lz = (vc * ls).clamp(0.5, 2.5);
         let extra = self.settings.auto_hide_bar;
         let soft = Color32::from_rgb(0xd0, 0xd8, 0xe1);
 
@@ -6364,7 +6803,7 @@ impl App {
                         artist_click = Some(c);
                     }
                     ui.add_space(4.0);
-                    self.lyrics_header(ui, vc);
+                    self.lyrics_header(ui, lz);
                     ui.add_space(2.0);
                     let bottom_h = 118.0 * vc;
                     let lyr_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
@@ -6376,7 +6815,7 @@ impl App {
                                 ui,
                                 Color32::TRANSPARENT,
                                 "np_lyrics",
-                                vc.min(1.15),
+                                lz,
                             )
                         },
                     );
@@ -6453,17 +6892,17 @@ impl App {
                         self.stage_extra_controls_scaled(ui, true, vc);
                     }
                     ui.add_space(10.0);
-                    self.lyrics_header(ui, vc);
+                    self.lyrics_header(ui, lz);
                     ui.add_space(4.0);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 230.0 * vc),
+                        Vec2::new(ui.available_width(), 230.0 * lz),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             self.lyrics_body(
                                 ui,
                                 Color32::TRANSPARENT,
                                 "np_lyrics",
-                                vc.min(1.15),
+                                lz,
                             )
                         },
                     );
@@ -6476,6 +6915,7 @@ impl App {
                 self.navigate(View::Artist(id, name));
             }
         }
+        self.stage_clock(ui, View::Waves);
     }
 
     /// Окно создания плейлиста.
@@ -6861,428 +7301,646 @@ impl App {
                 .size(12.0)
                 .color(MUT),
         );
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
         let mut s = self.settings.clone();
         let mut changed = false;
         let mut restart = false;
+        let mut cat = self.settings_cat;
 
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .id_salt("settings")
-            .show(ui, |ui| {
-                let head = |ui: &mut egui::Ui, t: &str| {
+        ui.horizontal_top(|ui| {
+            // Слева — список категорий, справа — содержимое выбранной.
+            ui.allocate_ui_with_layout(
+                Vec2::new(190.0, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .id_salt("settings_cats")
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for c in SettingsCat::all() {
+                                let on = c == cat;
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 28.0),
+                                    Sense::click(),
+                                );
+                                let p = ui.painter();
+                                if on {
+                                    p.rect_filled(rect, CornerRadius::same(8), ACCENT);
+                                } else if resp.hovered() {
+                                    p.rect_filled(
+                                        rect,
+                                        CornerRadius::same(8),
+                                        Color32::from_rgb(0x17, 0x1b, 0x22),
+                                    );
+                                }
+                                p.text(
+                                    egui::pos2(rect.left() + 12.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    c.label(),
+                                    FontId::proportional(13.0),
+                                    if on {
+                                        Color32::from_rgb(0x07, 0x0a, 0x0d)
+                                    } else {
+                                        TXT
+                                    },
+                                );
+                                if resp.clicked() {
+                                    cat = c;
+                                }
+                            }
+                        });
+                },
+            );
+            ui.add_space(14.0);
+            // Тонкая вертикальная черта между колонками.
+            let (sep_rect, _) =
+                ui.allocate_exact_size(Vec2::new(1.0, ui.available_height()), Sense::hover());
+            ui.painter().rect_filled(
+                sep_rect,
+                0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            );
+            ui.add_space(14.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.label(
+                        RichText::new(cat.label())
+                            .size(17.0)
+                            .strong()
+                            .color(TXT),
+                    );
                     ui.add_space(6.0);
-                    ui.label(RichText::new(t).size(11.0).strong().color(MUT));
-                    ui.add_space(4.0);
-                };
-
-                self.update_section(ui);
-
-                head(ui, "ВОСПРОИЗВЕДЕНИЕ");
-                changed |= ui
-                    .checkbox(&mut s.explicit, "Показывать треки с пометкой 18+")
-                    .changed();
-
-                head(ui, "ВИТРИНЫ И НИЖНЯЯ ПАНЕЛЬ");
-                changed |= ui
-                    .scope(|ui| {
-                        ui.spacing_mut().slider_width = 230.0;
-                        ui.add(
-                            egui::Slider::new(&mut s.spin_speed, 0.25..=3.0)
-                                .fixed_decimals(2)
-                                .text("Скорость вращения винила")
-                                .suffix("×"),
-                        )
-                        .on_hover_text(
-                            "1× — как пластинка на 33⅓ об/мин. На паузе диск плавно останавливается.",
-                        )
-                        .changed()
-                    })
-                    .inner;
-                ui.label(
-                    RichText::new(format!(
-                        "Сейчас: {:.2}× — примерно {:.0} об/мин",
-                        s.spin_speed,
-                        33.333 * s.spin_speed
-                    ))
-                    .size(11.5)
-                    .color(MUT),
-                );
-                ui.add_space(6.0);
-                changed |= ui
-                    .scope(|ui| {
-                        ui.spacing_mut().slider_width = 230.0;
-                        ui.add(
-                            egui::Slider::new(&mut s.vinyl_controls_scale, 0.7..=1.5)
-                                .fixed_decimals(2)
-                                .text("Размер элементов управления в «Виниле»")
-                                .suffix("×"),
-                        )
-                        .on_hover_text(
-                            "Масштабирует перемотку, кнопки транспорта, ряд кнопок \
-                             нижней панели и громкость на экране «Винил». В режиме \
-                             «Большой диск» размер ещё и подстраивается под окно.",
-                        )
-                        .changed()
-                    })
-                    .inner;
-                ui.label(
-                    RichText::new(format!(
-                        "Сейчас: {:.2}× — масштаб перемотки, кнопок и громкости на «Виниле»",
-                        s.vinyl_controls_scale
-                    ))
-                    .size(11.5)
-                    .color(MUT),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Диск в режиме «Большой диск»:")
-                            .size(12.5)
-                            .color(TXT),
-                    );
-                    ui.add_space(2.0);
-                    for side in DiscSide::all() {
-                        changed |= ui
-                            .radio_value(&mut s.vinyl_disc_side, side, side.label())
-                            .on_hover_text(
-                                "С какой стороны показывать большой диск: управление \
-                                 и текст всегда остаются в соседней колонке.",
-                            )
-                            .changed();
-                    }
-                });
-                ui.add_space(6.0);
-                changed |= ui
-                    .scope(|ui| {
-                        ui.spacing_mut().slider_width = 230.0;
-                        ui.add(
-                            egui::Slider::new(&mut s.poster_controls_scale, 0.7..=1.5)
-                                .fixed_decimals(2)
-                                .text("Размер элементов управления на «Постере»")
-                                .suffix("×"),
-                        )
-                        .on_hover_text(
-                            "Масштабирует перемотку, кнопки транспорта и ряд кнопок \
-                             нижней панели на экране «Постер».",
-                        )
-                        .changed()
-                    })
-                    .inner;
-                ui.label(
-                    RichText::new(format!(
-                        "Сейчас: {:.2}× — масштаб перемотки и кнопок на «Постере»",
-                        s.poster_controls_scale
-                    ))
-                    .size(11.5)
-                    .color(MUT),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Обложка на «Постере»:")
-                            .size(12.5)
-                            .color(TXT),
-                    );
-                    ui.add_space(2.0);
-                    for side in DiscSide::all() {
-                        changed |= ui
-                            .radio_value(&mut s.poster_cover_side, side, side.label())
-                            .on_hover_text(
-                                "С какой стороны показывать наклонённую обложку: \
-                                 текст и управление переезжают на другую сторону.",
-                            )
-                            .changed();
-                    }
-                });
-                ui.add_space(6.0);
-                changed |= ui
-                    .scope(|ui| {
-                        ui.spacing_mut().slider_width = 230.0;
-                        ui.add(
-                            egui::Slider::new(&mut s.waves_controls_scale, 0.7..=1.5)
-                                .fixed_decimals(2)
-                                .text("Размер элементов управления на «Волнах»")
-                                .suffix("×"),
-                        )
-                        .on_hover_text(
-                            "Масштабирует перемотку, кнопки транспорта и ряд кнопок \
-                             нижней панели на экране «Волны».",
-                        )
-                        .changed()
-                    })
-                    .inner;
-                ui.label(
-                    RichText::new(format!(
-                        "Сейчас: {:.2}× — масштаб перемотки и кнопок на «Волнах»",
-                        s.waves_controls_scale
-                    ))
-                    .size(11.5)
-                    .color(MUT),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Фон витрин")
-                        .size(12.5)
-                        .strong()
-                        .color(TXT),
-                );
-                ui.label(
-                    RichText::new(
-                        "«Альбом» — обложка текущего трека, «Исполнитель» — фото артиста \
-                         из Spotify, «Своё изображение» — файл PNG или JPEG с компьютера. \
-                         Пока фото или файл не загрузились, показывается обложка. \
-                         У каждой витрины есть по два тематических фона: у «Винила» — \
-                         светлое и тёмное дерево проигрывателя, у «Постера» — пробковая \
-                         и тёмная доска с кнопками, у «Волн» — ночное море и море на \
-                         закате. Ползунок «Затемнение фона» регулирует затемнение под \
-                         текстом вплоть до полного отключения (0%).",
-                    )
-                    .size(11.0)
-                    .color(MUT),
-                );
-                ui.add_space(4.0);
-                changed |= backdrop_setting_ui(
-                    ui,
-                    "«Винил»:",
-                    &mut s.backdrop_vinyl,
-                    &[BackdropKind::Wood, BackdropKind::WoodDark],
-                    &mut s.backdrop_dim_vinyl,
-                );
-                ui.add_space(4.0);
-                changed |= backdrop_setting_ui(
-                    ui,
-                    "«Постер»:",
-                    &mut s.backdrop_poster,
-                    &[BackdropKind::Board, BackdropKind::BoardDark],
-                    &mut s.backdrop_dim_poster,
-                );
-                ui.add_space(4.0);
-                changed |= backdrop_setting_ui(
-                    ui,
-                    "«Волны»:",
-                    &mut s.backdrop_waves,
-                    &[BackdropKind::Sea, BackdropKind::SeaSunset],
-                    &mut s.backdrop_dim_waves,
-                );
-                ui.add_space(8.0);
-                changed |= ui
-                    .checkbox(
-                        &mut s.auto_hide_bar,
-                        "Скрывать панель на «Виниле», «Постере» и «Волнах»",
-                    )
-                    .on_hover_text(
-                        "На экранах «Винил», «Постер» и «Волны» нижняя панель убирается, \
-                         а все её кнопки переезжают на сам экран.",
-                    )
-                    .changed();
-                ui.label(
-                    RichText::new(
-                        "Когда панель скрыта, на витринах остаются шафл, DJ, очередь, текст, \
-                         мини-плеер, устройство и громкость.",
-                    )
-                    .size(11.5)
-                    .color(MUT),
-                );
-                ui.add_space(4.0);
-                changed |= ui
-                    .checkbox(
-                        &mut s.auto_hide_pages,
-                        "Автоскрытие нижней панели в остальных разделах",
-                    )
-                    .on_hover_text(
-                        "В главной, поиске, плейлистах и настройках панель плавно уезжает вниз \
-                         после пары секунд без движения мыши и возвращается, когда курсор идёт \
-                         к нижнему краю окна. Если выключить — панель остаётся на месте.",
-                    )
-                    .changed();
-
-                head(ui, "УСТРОЙСТВО ВЫВОДА");
-                if self.devices.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "Список пуст: звук ещё не подключён. Запусти воспроизведение \
-                             в Spotify — устройство «Spotylite» появится здесь.",
-                        )
-                        .size(11.5)
-                        .color(MUT),
-                    );
-                } else {
-                    let mut pick: Option<String> = None;
-                    for d in &self.devices {
-                        let on = self.device_id.as_deref() == Some(d.id.as_str());
-                        let label = if d.is_active {
-                            format!("{}  ·  активное", d.name)
-                        } else {
-                            d.name.clone()
-                        };
-                        if ui.radio(on, label).clicked() && !on {
-                            pick = Some(d.id.clone());
-                        }
-                    }
-                    if let Some(id) = pick {
-                        self.device_id = Some(id.clone());
-                        self.ctrl(api::Req::Transfer(id));
-                        self.toast("Устройство вывода переключено");
-                    }
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Обновить список").size(12.0).color(TXT),
-                        )
-                        .fill(CARD)
-                        .corner_radius(6),
-                    )
-                    .clicked()
-                {
-                    self.ctrl(api::Req::Devices);
-                }
-
-                head(ui, "АККАУНТ");
-                if !self.profile.name.is_empty() {
-                    ui.label(
-                        RichText::new(format!("Подключён: {}", self.profile.name))
-                            .size(12.0)
-                            .color(TXT),
-                    );
-                    ui.add_space(4.0);
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Переподключить Spotify")
-                                .size(12.5)
-                                .color(TXT),
-                        )
-                        .fill(CARD)
-                        .corner_radius(6),
-                    )
-                    .on_hover_text(
-                        "Выйти и войти заново. Нужно один раз после обновления, \
-                         чтобы Spotify разрешил создавать плейлисты.",
-                    )
-                    .clicked()
-                {
-                    restart = true;
-                }
-
-                head(ui, "ГЛАВНАЯ СТРАНИЦА");
-                changed |= ui
-                    .checkbox(&mut s.show_daily, "Плейлисты дня")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut s.show_years, "Плейлисты года")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut s.show_mine, "Твои плейлисты")
-                    .changed();
-
-                head(ui, "ПЛЕЙЛИСТЫ ГОДА");
-                ui.label(
-                    RichText::new(
-                        "Ссылки на «Твой топ» из Spotify — по одной на строку. \
-                         Название и обложку подтяну сам, треки — при открытии. \
-                         Ссылку берём в Spotify: плейлист → «...» → Поделиться.",
-                    )
-                    .size(11.5)
-                    .color(MUT),
-                );
-                changed |= ui
-                    .add(
-                        egui::TextEdit::multiline(&mut s.year_links)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("https://open.spotify.com/playlist/…"),
-                    )
-                    .changed();
-                if s.year_links.trim().is_empty() {
-                    ui.label(
-                        RichText::new("Пока пусто — соберу подборку из любимых.")
-                            .size(11.0)
-                            .color(MUT),
-                    );
-                }
-
-                head(ui, "ЛЕВАЯ ПАНЕЛЬ");
-                changed |= ui
-                    .checkbox(&mut s.show_favorites, "Избранные плейлисты")
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut s.compact_side, "Только крупные обложки")
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut s.cover_sz, 10.0..=220.0)
-                            .text("Размер обложек")
-                            .suffix(" px"),
-                    )
-                    .changed();
-                ui.label(
-                    RichText::new(
-                        "Панель можно тянуть за правый край: в узком виде остаются только обложки.",
-                    )
-                    .size(11.5)
-                    .color(MUT),
-                );
-
-                head(ui, "ЧАСЫ");
-                changed |= ui.checkbox(&mut s.clock, "Показывать часы").changed();
-                ui.add_enabled_ui(s.clock, |ui| {
-                    for p in ClockPos::all() {
-                        changed |= ui
-                            .radio_value(&mut s.clock_pos, p, p.label())
-                            .changed();
-                    }
-                });
-
-                head(ui, "СИСТЕМА");
-                changed |= ui
-                    .checkbox(&mut s.close_to_tray, "Закрывать окно в трей")
-                    .changed();
-                ui.label(
-                    RichText::new(
-                        "Медиа-клавиши (играть/пауза, следующий, предыдущий) и значок в трее \
-                         работают всегда. Правый клик по значку — мини-плеер, управление и выход.",
-                    )
-                    .size(11.5)
-                    .color(MUT),
-                );
-
-                head(ui, "О ПРОГРАММЕ");
-                ui.horizontal(|ui| {
-                    let new_btn = egui::Button::new(
-                        RichText::new("Что нового").size(13.0).color(TXT),
-                    )
-                    .fill(CARD)
-                    .corner_radius(8)
-                    .min_size(Vec2::new(120.0, 28.0));
-                    if ui
-                        .add(new_btn)
-                        .on_hover_text("История версий spotylite")
-                        .clicked()
-                    {
-                        self.navigate(View::New);
-                    }
-                    ui.add_space(8.0);
-                    // Иконка гитхаба: настоящий силуэт Octocat из assets/.
-                    if self.github_tex.is_none() {
-                        self.github_tex = decode_texture(ui.ctx(), "github-icon", GITHUB_ICON);
-                    }
-                    if let Some(tex) = &self.github_tex {
-                        if github_btn(ui, 26.0, tex)
-                            .on_hover_text("Мой GitHub")
-                            .clicked()
-                        {
-                            ui.ctx().open_url(egui::OpenUrl {
-                                url: "https://github.com/Tynfolz".to_string(),
-                                new_tab: true,
-                            });
-                        }
-                    }
-                });
-            });
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .id_salt("settings")
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            match cat {
+                                SettingsCat::Update => {
+                                    self.update_section(ui);
+                                }
+                                SettingsCat::Playback => {
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut s.explicit,
+                                            "Показывать треки с пометкой 18+",
+                                        )
+                                        .changed();
+                                }
+                                SettingsCat::Stages => {
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut s.auto_hide_bar,
+                                            "Скрывать панель на «Виниле», «Постере» и «Волнах»",
+                                        )
+                                        .on_hover_text(
+                                            "На экранах «Винил», «Постер» и «Волны» нижняя панель убирается, \
+                                             а все её кнопки переезжают на сам экран.",
+                                        )
+                                        .changed();
+                                    ui.label(
+                                        RichText::new(
+                                            "Когда панель скрыта, на витринах остаются шафл, DJ, очередь, текст, \
+                                             мини-плеер, устройство и громкость.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_space(4.0);
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut s.auto_hide_pages,
+                                            "Автоскрытие нижней панели в остальных разделах",
+                                        )
+                                        .on_hover_text(
+                                            "В главной, поиске, плейлистах и настройках панель плавно уезжает вниз \
+                                             после пары секунд без движения мыши и возвращается, когда курсор идёт \
+                                             к нижнему краю окна. Если выключить — панель остаётся на месте.",
+                                        )
+                                        .changed();
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("Панели на витринах")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TXT),
+                                    );
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut s.hide_top_stage,
+                                            "Скрывать верхнюю панель на витринах",
+                                        )
+                                        .on_hover_text(
+                                            "На «Виниле», «Постере» и «Волнах» верхняя панель с поиском \
+                                             убирается, а три кружка окна появляются при наведении на верхний край.",
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut s.hide_right_stage,
+                                            "Скрывать правую панель на витринах",
+                                        )
+                                        .on_hover_text(
+                                            "На витринах правая панель «Очередь / Недавно / Текст» убирается, \
+                                             а её вкладки открываются заново в обычных разделах.",
+                                        )
+                                        .changed();
+                                }
+                                SettingsCat::Vinyl => {
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.spin_speed,
+                                        "Скорость вращения винила",
+                                        "1× — как пластинка на 33⅓ об/мин. На паузе диск плавно останавливается.",
+                                        0.25,
+                                        3.0,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Сейчас: {:.2}× — примерно {:.0} об/мин",
+                                            s.spin_speed,
+                                            33.333 * s.spin_speed
+                                        ))
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_space(6.0);
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.vinyl_controls_scale,
+                                        "Размер элементов управления в «Виниле»",
+                                        "Масштабирует перемотку, кнопки транспорта, ряд кнопок \
+                                         нижней панели и громкость на экране «Винил». В режиме \
+                                         «Большой диск» размер ещё и подстраивается под окно.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Диск в режиме «Большой диск»:")
+                                                .size(12.5)
+                                                .color(TXT),
+                                        );
+                                        ui.add_space(2.0);
+                                        for side in DiscSide::all() {
+                                            changed |= ui
+                                                .radio_value(&mut s.vinyl_disc_side, side, side.label())
+                                                .on_hover_text(
+                                                    "С какой стороны показывать большой диск: управление \
+                                                     и текст всегда остаются в соседней колонке.",
+                                                )
+                                                .changed();
+                                        }
+                                    });
+                                }
+                                SettingsCat::Poster => {
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.poster_controls_scale,
+                                        "Размер элементов управления на «Постере»",
+                                        "Масштабирует перемотку, кнопки транспорта и ряд кнопок \
+                                         нижней панели на экране «Постер».",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Обложка на «Постере»:")
+                                                .size(12.5)
+                                                .color(TXT),
+                                        );
+                                        ui.add_space(2.0);
+                                        for side in DiscSide::all() {
+                                            changed |= ui
+                                                .radio_value(&mut s.poster_cover_side, side, side.label())
+                                                .on_hover_text(
+                                                    "С какой стороны показывать наклонённую обложку: \
+                                                     текст и управление переезжают на другую сторону.",
+                                                )
+                                                .changed();
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "На широком окне справа от обложки появляется круглая \
+                                             фотография исполнителя.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                }
+                                SettingsCat::Waves => {
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.waves_controls_scale,
+                                        "Размер элементов управления на «Волнах»",
+                                        "Масштабирует перемотку, кнопки транспорта и ряд кнопок \
+                                         нижней панели на экране «Волны».",
+                                        0.6,
+                                        1.8,
+                                    );
+                                }
+                                SettingsCat::Backdrops => {
+                                    ui.label(
+                                        RichText::new(
+                                            "«Альбом» — обложка текущего трека, «Исполнитель» — фото артиста \
+                                             из Spotify, «Своё изображение» — файл PNG или JPEG с компьютера. \
+                                             Пока фото или файл не загрузились, показывается обложка. \
+                                             У каждой витрины есть по два тематических фона: у «Винила» — \
+                                             светлое и тёмное дерево проигрывателя, у «Постера» — пробковая \
+                                             и тёмная доска с кнопками, у «Волн» — ночное море и море на \
+                                             закате. Ползунок «Затемнение фона» регулирует затемнение под \
+                                             текстом вплоть до полного отключения (0%).",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_space(4.0);
+                                    changed |= backdrop_setting_ui(
+                                        ui,
+                                        "«Винил»:",
+                                        &mut s.backdrop_vinyl,
+                                        &[BackdropKind::Wood, BackdropKind::WoodDark],
+                                        &mut s.backdrop_dim_vinyl,
+                                    );
+                                    ui.add_space(4.0);
+                                    changed |= backdrop_setting_ui(
+                                        ui,
+                                        "«Постер»:",
+                                        &mut s.backdrop_poster,
+                                        &[BackdropKind::Board, BackdropKind::BoardDark],
+                                        &mut s.backdrop_dim_poster,
+                                    );
+                                    ui.add_space(4.0);
+                                    changed |= backdrop_setting_ui(
+                                        ui,
+                                        "«Волны»:",
+                                        &mut s.backdrop_waves,
+                                        &[BackdropKind::Sea, BackdropKind::SeaSunset],
+                                        &mut s.backdrop_dim_waves,
+                                    );
+                                }
+                                SettingsCat::Lyrics => {
+                                    ui.label(
+                                        RichText::new(
+                                            "Размер текста песен на каждой витрине. В правой панели \
+                                             «Текст» используется размер с «Винила».",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.lyrics_scale,
+                                        "Текст песни на «Виниле»",
+                                        "Размер строк текста песни на экране «Винил» и в правой панели «Текст».",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.lyrics_scale_poster,
+                                        "Текст песни на «Постере»",
+                                        "Размер строк текста песни на экране «Постер».",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.lyrics_scale_waves,
+                                        "Текст песни на «Волнах»",
+                                        "Размер строк текста песни на экране «Волны».",
+                                        0.6,
+                                        1.8,
+                                    );
+                                }
+                                SettingsCat::Buttons => {
+                                    ui.label(
+                                        RichText::new(
+                                            "Размеры кнопок и строки поиска в верхней панели и левой колонке.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.bell_scale,
+                                        "Колокольчик",
+                                        "Размер кнопки уведомлений в верхней панели.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.clock_scale,
+                                        "Часы",
+                                        "Размер часов в верхней панели и на витринах.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.search_scale,
+                                        "Поисковая строка",
+                                        "Размер строки поиска в верхней панели.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.back_scale,
+                                        "Кнопка «Назад»",
+                                        "Размер кнопки возврата в верхней панели.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.logo_scale,
+                                        "Логотип",
+                                        "Размер логотипа spotylite в левой панели.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.nav_liked_scale,
+                                        "Кнопка «Любимые треки»",
+                                        "Размер пункта «Любимые треки» в левой панели.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                    changed |= settings_scale_slider(
+                                        ui,
+                                        &mut s.nav_settings_scale,
+                                        "Кнопка «Настройки»",
+                                        "Размер пункта «Настройки» в левой панели.",
+                                        0.6,
+                                        1.8,
+                                    );
+                                }
+                                SettingsCat::Clock => {
+                                    changed |= ui.checkbox(&mut s.clock, "Показывать часы").changed();
+                                    ui.label(
+                                        RichText::new(
+                                            "В обычных разделах часы показываются в верхней панели или \
+                                             в нижней панели плеера — место выбирается ниже.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_enabled_ui(s.clock, |ui| {
+                                        ui.label(
+                                            RichText::new("Обычные разделы:")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(TXT),
+                                        );
+                                        for p in ClockPos::all() {
+                                            changed |= ui
+                                                .radio_value(&mut s.clock_pos, p, p.label())
+                                                .changed();
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Витрины:")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(TXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "На «Виниле», «Постере» и «Волнах» часы рисуются поверх \
+                                                 самого экрана — для каждой витрины место своё.",
+                                            )
+                                            .size(11.5)
+                                            .color(MUT),
+                                        );
+                                        changed |= stage_clock_setting_ui(
+                                            ui,
+                                            "«Винил»",
+                                            &mut s.clock_vinyl,
+                                        );
+                                        changed |= stage_clock_setting_ui(
+                                            ui,
+                                            "«Постер»",
+                                            &mut s.clock_poster,
+                                        );
+                                        changed |= stage_clock_setting_ui(
+                                            ui,
+                                            "«Волны»",
+                                            &mut s.clock_waves,
+                                        );
+                                    });
+                                }
+                                SettingsCat::Sidebar => {
+                                    changed |= ui
+                                        .checkbox(&mut s.show_favorites, "Избранные плейлисты")
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(&mut s.compact_side, "Только крупные обложки")
+                                        .changed();
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut s.cover_sz, 10.0..=220.0)
+                                                .text("Размер обложек")
+                                                .suffix(" px"),
+                                        )
+                                        .changed();
+                                    ui.label(
+                                        RichText::new(
+                                            "Панель можно тянуть за правый край: в узком виде остаются только обложки.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                }
+                                SettingsCat::Home => {
+                                    changed |= ui
+                                        .checkbox(&mut s.show_daily, "Плейлисты дня")
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(&mut s.show_years, "Плейлисты года")
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(&mut s.show_mine, "Твои плейлисты")
+                                        .changed();
+                                }
+                                SettingsCat::YearLists => {
+                                    ui.label(
+                                        RichText::new(
+                                            "Ссылки на «Твой топ» из Spotify — по одной на строку. \
+                                             Название и обложку подтяну сам, треки — при открытии. \
+                                             Ссылку берём в Spotify: плейлист → «...» → Поделиться.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    changed |= ui
+                                        .add(
+                                            egui::TextEdit::multiline(&mut s.year_links)
+                                                .desired_rows(4)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("https://open.spotify.com/playlist/…"),
+                                        )
+                                        .changed();
+                                    if s.year_links.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "Пока пусто — соберу подборку из любимых.",
+                                            )
+                                            .size(11.0)
+                                            .color(MUT),
+                                        );
+                                    }
+                                }
+                                SettingsCat::Output => {
+                                    if self.devices.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "Список пуст: звук ещё не подключён. Запусти воспроизведение \
+                                                 в Spotify — устройство «Spotylite» появится здесь.",
+                                            )
+                                            .size(11.5)
+                                            .color(MUT),
+                                        );
+                                    } else {
+                                        let mut pick: Option<String> = None;
+                                        for d in &self.devices {
+                                            let on =
+                                                self.device_id.as_deref() == Some(d.id.as_str());
+                                            let label = if d.is_active {
+                                                format!("{}  ·  активное", d.name)
+                                            } else {
+                                                d.name.clone()
+                                            };
+                                            if ui.radio(on, label).clicked() && !on {
+                                                pick = Some(d.id.clone());
+                                            }
+                                        }
+                                        if let Some(id) = pick {
+                                            self.device_id = Some(id.clone());
+                                            self.ctrl(api::Req::Transfer(id));
+                                            self.toast("Устройство вывода переключено");
+                                        }
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Обновить список")
+                                                    .size(12.0)
+                                                    .color(TXT),
+                                            )
+                                            .fill(CARD)
+                                            .corner_radius(6),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ctrl(api::Req::Devices);
+                                    }
+                                }
+                                SettingsCat::Account => {
+                                    if !self.profile.name.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Подключён: {}",
+                                                self.profile.name
+                                            ))
+                                            .size(12.0)
+                                            .color(TXT),
+                                        );
+                                        ui.add_space(4.0);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Переподключить Spotify")
+                                                    .size(12.5)
+                                                    .color(TXT),
+                                            )
+                                            .fill(CARD)
+                                            .corner_radius(6),
+                                        )
+                                        .on_hover_text(
+                                            "Выйти и войти заново. Нужно один раз после обновления, \
+                                             чтобы Spotify разрешил создавать плейлисты.",
+                                        )
+                                        .clicked()
+                                    {
+                                        restart = true;
+                                    }
+                                }
+                                SettingsCat::System => {
+                                    changed |= ui
+                                        .checkbox(&mut s.close_to_tray, "Закрывать окно в трей")
+                                        .changed();
+                                    ui.label(
+                                        RichText::new(
+                                            "Медиа-клавиши (играть/пауза, следующий, предыдущий) и значок в трее \
+                                             работают всегда. Правый клик по значку — мини-плеер, управление и выход.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                }
+                                SettingsCat::About => {
+                                    ui.horizontal(|ui| {
+                                        let new_btn = egui::Button::new(
+                                            RichText::new("Что нового").size(13.0).color(TXT),
+                                        )
+                                        .fill(CARD)
+                                        .corner_radius(8)
+                                        .min_size(Vec2::new(120.0, 28.0));
+                                        if ui
+                                            .add(new_btn)
+                                            .on_hover_text("История версий spotylite")
+                                            .clicked()
+                                        {
+                                            self.navigate(View::New);
+                                        }
+                                        ui.add_space(8.0);
+                                        // Иконка гитхаба: настоящий силуэт Octocat из assets/.
+                                        if self.github_tex.is_none() {
+                                            self.github_tex = decode_texture(
+                                                ui.ctx(),
+                                                "github-icon",
+                                                GITHUB_ICON,
+                                            );
+                                        }
+                                        if let Some(tex) = &self.github_tex {
+                                            if github_btn(ui, 26.0, tex)
+                                                .on_hover_text("Мой GitHub")
+                                                .clicked()
+                                            {
+                                                ui.ctx().open_url(egui::OpenUrl {
+                                                    url: "https://github.com/Tynfolz".to_string(),
+                                                    new_tab: true,
+                                                });
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "spotylite v{}",
+                                            update::CURRENT_VERSION
+                                        ))
+                                        .size(12.0)
+                                        .color(MUT),
+                                    );
+                                }
+                            }
+                        });
+                },
+            );
+        });
+        self.settings_cat = cat;
 
         if changed {
             let old_links = year_link_ids(&self.settings.year_links);
@@ -8049,7 +8707,8 @@ impl App {
             .unwrap_or_else(|| "Ничего не играет".to_string());
         ui.label(RichText::new(now_name).size(12.0).color(MUT));
         ui.add_space(8.0);
-        self.lyrics_body(ui, SIDEBAR, "lyrics_scroll", 1.0);
+        let z = self.settings.lyrics_scale.clamp(0.5, 2.5);
+        self.lyrics_body(ui, SIDEBAR, "lyrics_scroll", z);
     }
 
     /// Содержимое текста песни — общее для правой панели и экрана «Сейчас играет».
@@ -9816,6 +10475,69 @@ fn paint_tilted_cover(
     }
 }
 
+/// Круглая фотография исполнителя (аватарка) на «Постере»: мягкая тень,
+/// снимок, обрезанный по кругу, и тонкое кольцо. Пока фото не загрузилось,
+/// показывается круг-заглушка с первой буквой имени.
+fn paint_artist_avatar(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    diameter: f32,
+    tex: Option<egui::TextureId>,
+    letter: &str,
+) {
+    let r = diameter * 0.5;
+    p.circle_filled(
+        egui::pos2(center.x, center.y + r * 0.07),
+        r + 4.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 86),
+    );
+    match tex {
+        Some(id) => {
+            let seg = 72usize;
+            let mut mesh = egui::Mesh::default();
+            mesh.texture_id = id;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center,
+                uv: egui::pos2(0.5, 0.5),
+                color: Color32::WHITE,
+            });
+            for i in 0..=seg {
+                let a = i as f32 / seg as f32 * std::f32::consts::TAU;
+                let (s, c) = a.sin_cos();
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: egui::pos2(center.x + c * r, center.y + s * r),
+                    uv: egui::pos2(0.5 + 0.49 * c, 0.5 + 0.49 * s),
+                    color: Color32::WHITE,
+                });
+            }
+            for i in 0..seg as u32 {
+                mesh.add_triangle(0, i + 1, i + 2);
+            }
+            p.add(egui::Shape::mesh(mesh));
+        }
+        None => {
+            p.circle_filled(center, r, Color32::from_rgb(0x1a, 0x1f, 0x27));
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                letter,
+                FontId::proportional(r * 0.82),
+                MUT,
+            );
+        }
+    }
+    p.circle_stroke(
+        center,
+        r,
+        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+    );
+    p.circle_stroke(
+        center,
+        r + 3.0,
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 180)),
+    );
+}
+
 /// Тематический фон витрины, нарисованный процедурно: дерево
 /// («Винил»), пробковая доска («Постер») или море («Волны»).
 fn paint_theme_backdrop(
@@ -9850,7 +10572,9 @@ fn paint_backdrop_wood(p: &egui::Painter, rect: Rect, dark: bool, dim: f32) {
     } else {
         (Color32::from_rgb(74, 46, 27), Color32::from_rgb(36, 22, 13))
     };
-    paint_vgrad(p, rect, top_col, bot_col);
+    // Плавный переход дерева сверху вниз тоже привязан к общему ползунку
+    // затемнения: при 0% корпус ровного тона, без тёмного низа.
+    paint_vgrad(p, rect, top_col, mix_color(top_col, bot_col, dim));
     // Доски корпуса: горизонтальные полосы с лёгким перепадом тона и швами.
     let planks = 4usize;
     for i in 0..planks {
@@ -10030,9 +10754,10 @@ fn paint_backdrop_board(p: &egui::Painter, rect: Rect, dark: bool, dim: f32) {
     } else {
         (Color32::from_rgb(60, 38, 24), Color32::from_rgb(35, 21, 12))
     };
-    paint_vgrad(p, rect, frame_top, frame_bot);
     let frame = 16.0;
     let cork = rect.shrink(frame);
+    // Плавный переход материалов тоже привязан к общему затемнению фона.
+    paint_vgrad(p, rect, frame_top, mix_color(frame_top, frame_bot, dim));
     // Поверхность доски: пробка — тёплый песочный градиент, тёмный
     // вариант — графитовая доска холодного сине-серого оттенка.
     let (surface_top, surface_bot) = if dark {
@@ -10040,7 +10765,12 @@ fn paint_backdrop_board(p: &egui::Painter, rect: Rect, dark: bool, dim: f32) {
     } else {
         (Color32::from_rgb(102, 72, 44), Color32::from_rgb(68, 47, 29))
     };
-    paint_vgrad(p, cork, surface_top, surface_bot);
+    paint_vgrad(
+        p,
+        cork,
+        surface_top,
+        mix_color(surface_top, surface_bot, dim),
+    );
     // Крупные мягкие пятна/разводы.
     for i in 0..18u32 {
         let seed = i * 5 + 1;
@@ -11284,6 +12014,49 @@ fn pick_image_file() -> Option<String> {
 #[cfg(not(windows))]
 fn pick_image_file() -> Option<String> {
     None
+}
+
+/// Ползунок масштаба (например 0.6…1.8×) с подписью текущего значения.
+fn settings_scale_slider(
+    ui: &mut egui::Ui,
+    val: &mut f32,
+    label: &str,
+    hint: &str,
+    lo: f32,
+    hi: f32,
+) -> bool {
+    let mut changed = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = 230.0;
+        changed = ui
+            .add(
+                egui::Slider::new(val, lo..=hi)
+                    .fixed_decimals(2)
+                    .text(label)
+                    .suffix("×"),
+            )
+            .on_hover_text(hint)
+            .changed();
+    });
+    ui.label(
+        RichText::new(format!("Сейчас: {:.2}×", *val))
+            .size(11.5)
+            .color(MUT),
+    );
+    ui.add_space(2.0);
+    changed
+}
+
+/// Выбор места часов для одной витрины («Винил», «Постер», «Волны»).
+fn stage_clock_setting_ui(ui: &mut egui::Ui, label: &str, pos: &mut StageClockPos) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(label).size(12.5).color(TXT));
+        for p in StageClockPos::all() {
+            changed |= ui.radio_value(pos, p, p.label()).changed();
+        }
+    });
+    changed
 }
 
 /// Настройка фона для одной витрины: «Альбом» / «Исполнитель» /
