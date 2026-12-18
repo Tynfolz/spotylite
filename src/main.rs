@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod discord;
 mod net;
 mod oauth;
 mod player;
@@ -12,6 +13,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Vec2,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +25,61 @@ const CARD: Color32 = Color32::from_rgb(0x17, 0x1b, 0x22);
 const CARD_HOVER: Color32 = Color32::from_rgb(0x22, 0x28, 0x31);
 const TXT: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf5);
 const MUT: Color32 = Color32::from_rgb(0x93, 0x9d, 0xab);
-const ACCENT: Color32 = Color32::from_rgb(0x1d, 0xb9, 0x54);
+
+/// Цвет акцента из настроек (по умолчанию — фирменный зелёный Spotify).
+/// Хранится в атомике, чтобы его можно было менять на лету без перезапуска.
+const ACCENT_DEFAULT_HEX: &str = "#1db954";
+static ACCENT_RGB: AtomicU32 = AtomicU32::new(0x1db954);
+
+fn accent() -> Color32 {
+    let v = ACCENT_RGB.load(Ordering::Relaxed);
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+fn accent_alpha(a: u8) -> Color32 {
+    let c = accent();
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let t = s.trim().trim_start_matches('#');
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let b = t.as_bytes();
+    if b.len() == 6 {
+        Some([
+            hex(b[0])? * 16 + hex(b[1])?,
+            hex(b[2])? * 16 + hex(b[3])?,
+            hex(b[4])? * 16 + hex(b[5])?,
+        ])
+    } else if b.len() == 3 {
+        Some([hex(b[0])? * 17, hex(b[1])? * 17, hex(b[2])? * 17])
+    } else {
+        None
+    }
+}
+
+/// Применить цвет акцента из HEX-строки. Возвращает `false`, если строка не цвет.
+fn set_accent(hex: &str) -> bool {
+    let Some([r, g, b]) = parse_hex_color(hex) else {
+        return false;
+    };
+    ACCENT_RGB.store(
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+        Ordering::Relaxed,
+    );
+    true
+}
+
+fn color_hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
 
 /// Размер мини-плеера (отдельное окно поверх всех).
 const MINI_W: f32 = 424.0;
@@ -37,8 +93,20 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.15",
+        "0.1.16",
         "сейчас",
+        &[
+            "Очередь в правой панели теперь можно перетаскивать: тяни строку вверх или вниз, и порядок треков меняется на ходу. Перестановка сохраняется, пока играет текущий список.",
+            "В меню трека по правому клику появился пункт «Играть следующим» — трек встаёт в начало очереди и запускается сразу после текущего. «Добавить в очередь» по-прежнему ставит трек в конец.",
+            "Discord Rich Presence: в настройках, в категории «Система», включается показ статуса «слушает spotylite — трек, исполнитель» с полосой времени. Нужен Application ID из Discord Developer Portal и запущенный Discord.",
+            "Новая категория настроек «Оформление»: цвет акцента выбирается из восьми готовых цветов, палитрой или HEX-кодом и применяется сразу — кнопки, полосы перемотки, активные вкладки и переключатели перекрашиваются на лету.",
+            "В мини-плеере появилась полоса перемотки с текущим и общим временем; она показывается, когда окно достаточно высокое, и прячется в самом компактном виде.",
+            "Переключение между витринами «Винил», «Постер» и «Волны» стало плавным: новый экран мягко проявляется за треть секунды.",
+        ],
+    ),
+    (
+        "0.1.15",
+        "ранее",
         &[
             "В настройках, в категории «Витрины и панели», появились отдельные переключатели «Скрывать левую панель на витринах» и «Скрывать верхнюю панель на витринах»: на «Виниле», «Постере» и «Волнах» панели прячутся за край окна и плавно выезжают, когда курсор подходит к левому или верхнему краю (верхняя — вместе с тремя кружками окна).",
             "Фотография исполнителя на «Постере» теперь того же размера, что и обложка, и оформлена такой же наклонённой карточкой-«полароидом»; при необходимости обложка и фото вместе подстраиваются под ширину окна.",
@@ -309,12 +377,13 @@ enum SettingsCat {
     YearLists,
     Output,
     Account,
+    Appearance,
     System,
     About,
 }
 
 impl SettingsCat {
-    fn all() -> [SettingsCat; 17] {
+    fn all() -> [SettingsCat; 18] {
         [
             SettingsCat::Update,
             SettingsCat::Playback,
@@ -331,6 +400,7 @@ impl SettingsCat {
             SettingsCat::YearLists,
             SettingsCat::Output,
             SettingsCat::Account,
+            SettingsCat::Appearance,
             SettingsCat::System,
             SettingsCat::About,
         ]
@@ -353,6 +423,7 @@ impl SettingsCat {
             SettingsCat::YearLists => "Плейлисты года",
             SettingsCat::Output => "Устройство вывода",
             SettingsCat::Account => "Аккаунт",
+            SettingsCat::Appearance => "Оформление",
             SettingsCat::System => "Система",
             SettingsCat::About => "О программе",
         }
@@ -567,6 +638,12 @@ struct Settings {
     logo_scale: f32,
     nav_liked_scale: f32,
     nav_settings_scale: f32,
+    /// Цвет акцента интерфейса в HEX (`#rrggbb`).
+    accent_color: String,
+    /// Discord Rich Presence: показывать в Discord, что слушаешь трек.
+    discord_rpc: bool,
+    /// Application ID приложения Discord (числовой id из Developer Portal).
+    discord_client_id: String,
 }
 
 impl Default for Settings {
@@ -619,6 +696,9 @@ impl Default for Settings {
             logo_scale: 1.0,
             nav_liked_scale: 1.0,
             nav_settings_scale: 1.0,
+            accent_color: ACCENT_DEFAULT_HEX.to_string(),
+            discord_rpc: false,
+            discord_client_id: String::new(),
         }
     }
 }
@@ -837,7 +917,7 @@ fn menu_sep(ui: &mut egui::Ui) {
 /// Кнопка обновления: акцентная (главное действие) или обычная.
 fn upd_button(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
     let (fill, col) = if primary {
-        (ACCENT, Color32::from_rgb(0x0a, 0x0c, 0x0f))
+        (accent(), Color32::from_rgb(0x0a, 0x0c, 0x0f))
     } else {
         (CARD, TXT)
     };
@@ -893,6 +973,15 @@ struct App {
     queue_tx: Sender<Vec<api::Track>>,
     queue_rx: Receiver<Vec<api::Track>>,
     queue_loading: bool,
+    /// Локальный порядок очереди: пользователь переставлял строки или
+    /// добавлял треки («Играть следующим» / «В очередь»). Пока флаг стоит,
+    /// обновления из Soloist не затирают список.
+    queue_local: bool,
+    /// Индекс строки очереди, которую сейчас тянут мышью.
+    queue_dragging: Option<usize>,
+    /// Какой трек мы только что принудительно запустили из локальной
+    /// очереди и когда — чтобы старые события состояния не откатывали его.
+    queue_force: Option<(String, Instant)>,
     /// Недавно прослушанные треки (Web API).
     recent: Vec<api::Track>,
     recent_loading: bool,
@@ -1078,6 +1167,13 @@ struct App {
     upd_state: UpdState,
     /// Проверка запущена кнопкой в настройках — о результате сообщаем тостом.
     upd_manual: bool,
+
+    /// Канал фонового потока Discord Rich Presence.
+    discord_tx: Sender<discord::Cmd>,
+    /// Подпись последнего отправленного в Discord статуса.
+    discord_sig: String,
+    /// Прогресс плавного перехода между витринами (0 — начало, 1 — конец).
+    stage_anim: f32,
 }
 
 impl App {
@@ -1117,6 +1213,9 @@ impl App {
             queue_tx,
             queue_rx,
             queue_loading: false,
+            queue_local: false,
+            queue_dragging: None,
+            queue_force: None,
             recent: load_recent(),
             recent_loading: false,
             lyrics: None,
@@ -1225,7 +1324,12 @@ impl App {
             upd_rx,
             upd_state: UpdState::Idle,
             upd_manual: false,
+            discord_tx: discord::start(),
+            discord_sig: String::new(),
+            stage_anim: 1.0,
         };
+        // Цвет акцента из настроек применяем до первого кадра.
+        set_accent(&app.settings.accent_color);
         // Панели сразу в том состоянии, в котором их просят настройки.
         app.side_open = !app.settings.hide_side_panels;
         app.top_open = !app.settings.hide_side_panels;
@@ -1706,6 +1810,8 @@ impl App {
 
     /// Открыть экран и запустить загрузку его данных.
     fn open_view(&mut self, v: View) {
+        let old_view = self.view.clone();
+        let target_stage = matches!(&v, View::NowPlaying | View::Poster | View::Waves);
         self.err = None;
         self.loading = true;
         // Данные релиза из звоночка живут только до следующего перехода.
@@ -1800,6 +1906,11 @@ impl App {
         // У каждого плейлиста и страницы — своя сортировка: восстанавливаем её.
         let pref = App::sort_key(&self.view).and_then(|k| self.settings.sorts.get(&k).copied());
         (self.sort, self.sort_desc) = pref.unwrap_or((SortMode::Default, false));
+        // Переход между витринами («Винил» ↔ «Постер» ↔ «Волны») — плавное
+        // проявление нового экрана; смена витрины на обычный раздел — сразу.
+        if target_stage && is_stage(&old_view) && old_view != self.view {
+            self.stage_anim = 0.0;
+        }
     }
 
     /// Ключ для запоминания сортировки экрана. `None` — экран без списка
@@ -1943,7 +2054,13 @@ impl App {
             }
         }
         while let Ok(items) = self.queue_rx.try_recv() {
-            self.queue = items;
+            // Пока в очереди есть локальные правки (перетаскивание,
+            // «Играть следующим», «В очередь»), порядок из Soloist не
+            // затирает список — иначе перестановка пропадала бы при
+            // каждом обновлении.
+            if !self.queue_local && self.queue_dragging.is_none() {
+                self.queue = items;
+            }
             self.queue_loading = false;
         }
         while let Ok(res) = self.auth_rx.try_recv() {
@@ -2189,6 +2306,18 @@ impl App {
                 }
                 api::Evt::Player(Some(s)) => {
                     self.state_pending = false;
+                    // Устаревшее состояние (ещё звучит прежний трек), пришедшее
+                    // до подтверждения принудительного перехода из локальной
+                    // очереди, пропускаем целиком — иначе позиция и длительность
+                    // на миг откатывались бы к старому треку.
+                    if let Some((forced, at)) = self.queue_force.clone() {
+                        let ours = s.track.as_ref().map(|t| t.uri == forced).unwrap_or(false);
+                        if ours || at.elapsed() >= Duration::from_secs(6) {
+                            self.queue_force = None;
+                        } else {
+                            continue;
+                        }
+                    }
                     self.playing = s.playing;
                     self.playback_ours =
                         s.active_device.is_some() && s.active_device == self.device_id;
@@ -2248,7 +2377,9 @@ impl App {
                         }
                     }
                     if let Some(t) = s.track {
-                        let changed = self.now.as_ref().map(|n| n.uri != t.uri).unwrap_or(true);
+                        let changed =
+                            self.now.as_ref().map(|n| n.uri != t.uri).unwrap_or(true);
+                        let mut forced = false;
                         if changed {
                             self.want_image(t.image_big.clone());
                             self.heard.push_back(t.uri.clone());
@@ -2258,11 +2389,34 @@ impl App {
                             self.push_recent(&t);
                             self.smart_mark = self.smart_mark.saturating_add(1);
                             self.maybe_smart_pick(&t);
-                            if self.queue_open && self.panel == PanelTab::Queue {
+                            // Локальная очередь: если следующий трек совпал
+                            // с её началом — убираем его; если Spotify
+                            // переключил на другой — запускаем свой.
+                            if !self.dj && self.queue_local {
+                                if self
+                                    .queue
+                                    .first()
+                                    .map(|q| q.uri == t.uri)
+                                    .unwrap_or(false)
+                                {
+                                    self.queue.remove(0);
+                                    if self.queue.is_empty() {
+                                        self.queue_local = false;
+                                    }
+                                } else if !self.queue.is_empty() {
+                                    forced = self.force_queue_front();
+                                }
+                            }
+                            if !forced
+                                && self.queue_open
+                                && self.panel == PanelTab::Queue
+                            {
                                 self.refresh_queue();
                             }
                         }
-                        self.now = Some(t);
+                        if !forced {
+                            self.now = Some(t);
+                        }
                     }
                 }
                 api::Evt::Player(None) => {
@@ -2379,6 +2533,56 @@ impl App {
                 }
             }
         }
+        self.sync_discord();
+    }
+
+    /// Синхронизировать Discord Rich Presence с текущим треком и настройками.
+    /// Статус уходит в фоновый поток только когда что-то действительно
+    /// изменилось (трек, пауза/воспроизведение, настройка или Application ID).
+    fn sync_discord(&mut self) {
+        let enabled = self.settings.discord_rpc
+            && !self.settings.discord_client_id.trim().is_empty();
+        let (uri, playing, title, artists, dur, pos) = match &self.now {
+            Some(t) => {
+                let dur = if self.dur > 0 { self.dur } else { t.duration_ms };
+                (
+                    t.uri.clone(),
+                    self.playing,
+                    t.name.clone(),
+                    t.artists.clone(),
+                    dur,
+                    self.shown_pos(),
+                )
+            }
+            None => (String::new(), false, String::new(), String::new(), 0, 0),
+        };
+        let pos_bucket = if playing { pos / 15_000 } else { 0 };
+        let sig = format!(
+            "{}|{}|{}|{}|{}|{}",
+            enabled,
+            self.settings.discord_client_id.trim(),
+            uri,
+            playing,
+            dur,
+            pos_bucket
+        );
+        if sig == self.discord_sig {
+            return;
+        }
+        self.discord_sig = sig;
+        let cmd = if !enabled || uri.is_empty() {
+            discord::Cmd::Update(None)
+        } else {
+            discord::Cmd::Update(Some(discord::Presence::new(
+                &self.settings.discord_client_id,
+                &title,
+                &artists,
+                dur,
+                pos,
+                playing,
+            )))
+        };
+        let _ = self.discord_tx.send(cmd);
     }
 
     /// Умное перемешивание: раз в несколько треков подмешиваем в очередь
@@ -2423,6 +2627,9 @@ impl App {
         };
         self.shuffle = ShuffleMode::Off;
         self.smart_mark = 0;
+        self.queue_local = false;
+        self.queue_force = None;
+        self.queue_dragging = None;
         self.dj = true;
         self.ctrl(api::Req::Dj(device));
         self.poll_soon();
@@ -2487,6 +2694,12 @@ impl App {
         self.dj = false;
         self.smart_mark = 0;
         let t = list[index].clone();
+        // Новый список — это новая очередь: локальные правки прежней
+        // (перетаскивание, «Играть следующим») больше не действуют.
+        self.queue.clear();
+        self.queue_local = false;
+        self.queue_force = None;
+        self.queue_dragging = None;
         self.dur = t.duration_ms;
         self.want_image(t.image_big.clone());
         self.now = Some(t.clone());
@@ -2588,7 +2801,7 @@ impl App {
                             .strong()
                             .color(Color32::BLACK),
                     )
-                    .fill(ACCENT)
+                    .fill(accent())
                     .min_size(Vec2::new(280.0, 48.0));
                     if ui.add(btn).clicked() {
                         self.err = None;
@@ -2677,7 +2890,7 @@ impl App {
                             .strong()
                             .color(Color32::BLACK),
                     )
-                    .fill(ACCENT)
+                    .fill(accent())
                     .min_size(Vec2::new(260.0, 40.0));
                     if ui.add(b).clicked() {
                         let _ = webbrowser::open(player::KEY_PAGE);
@@ -2703,7 +2916,7 @@ impl App {
                             .strong()
                             .color(Color32::BLACK),
                     )
-                    .fill(ACCENT)
+                    .fill(accent())
                     .min_size(Vec2::new(260.0, 44.0));
                     if ui.add(ok).clicked() {
                         let key = self.key_input.trim().to_string();
@@ -3169,6 +3382,8 @@ impl App {
     /// Медиа-клавиши «следующий» (next = true) и «предыдущий».
     fn skip_track(&mut self, next: bool) {
         if let Some(d) = self.cmd_device() {
+            // Ручной переход отменяет ожидание принудительного трека.
+            self.queue_force = None;
             if next {
                 self.ctrl(api::Req::Next(d));
             } else {
@@ -3448,10 +3663,21 @@ impl App {
                                 // Блок центрируем по высоте; в низком окне
                                 // отступы поменьше, чтобы всё влезло.
                                 let title_h = if h < 90.0 { 17.0 } else { 19.0 };
-                                let gap_row = if h < 90.0 { 4.0 } else { 8.0 };
+                                // Полоса перемотки появляется, когда по высоте
+                                // есть место: в самом низком окне остаются только
+                                // название и кнопки.
+                                let seek_on = extra_on && h >= 92.0 && self.now.is_some();
+                                let (gap_row, gap_seek) = if seek_on {
+                                    if h < 104.0 { (2.0, 4.0) } else { (6.0, 6.0) }
+                                } else if h < 90.0 {
+                                    (4.0, 0.0)
+                                } else {
+                                    (8.0, 0.0)
+                                };
                                 let block = title_h
                                     + if line_on { 2.0 + 16.0 } else { 0.0 }
                                     + gap_row
+                                    + if seek_on { 12.0 + gap_seek } else { 0.0 }
                                     + 34.0;
                                 ui.add_space(((h - block) * 0.5).max(1.0));
                                 // Название трека и крестик.
@@ -3513,6 +3739,10 @@ impl App {
                                     );
                                 }
                                 ui.add_space(gap_row);
+                                if seek_on {
+                                    self.mini_seek_row(ui);
+                                    ui.add_space(gap_seek);
+                                }
 
                                 // Перемешивание, транспорт и DJ — по центру; лайк — справа.
                                 // В узком окне перемешивание и DJ убираем.
@@ -3536,7 +3766,7 @@ impl App {
                                             ui.painter().circle_filled(
                                                 egui::pos2(sh.rect.right() - 2.0, sh.rect.top() + 4.0),
                                                 2.2,
-                                                Color32::from_rgb(0x7d, 0xf0, 0xa8),
+                                                accent(),
                                             );
                                         }
                                         let hint = match self.shuffle {
@@ -3616,7 +3846,7 @@ impl App {
                                             ),
                                         )
                                         .fill(if self.dj {
-                                            ACCENT
+                                            accent()
                                         } else {
                                             Color32::from_rgb(0x16, 0x1a, 0x20)
                                         })
@@ -3686,6 +3916,79 @@ impl App {
         }
     }
 
+    /// Компактная полоса перемотки для мини-плеера: время по краям и
+    /// тонкая линия с бегунком между ними.
+    fn mini_seek_row(&mut self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 12.0),
+            Sense::hover(),
+        );
+        let dur = self.dur.max(1);
+        let played = if self.seeking { self.pos } else { self.shown_pos() };
+        let cur = fmt_time(played.min(dur));
+        let total = fmt_time(dur);
+        let font = FontId::proportional(9.5);
+        let tw = |txt: &str| {
+            ui.fonts(|f| {
+                f.layout_no_wrap(txt.to_owned(), font.clone(), MUT)
+                    .size()
+                    .x
+            })
+        };
+        let cur_w = tw(&cur);
+        let total_w = tw(&total);
+        let line_l = rect.left() + cur_w + 6.0;
+        let line_r = rect.right() - total_w - 6.0;
+        if line_r - line_l < 36.0 {
+            return;
+        }
+        let line = Rect::from_min_max(
+            egui::pos2(line_l, rect.center().y - 1.5),
+            egui::pos2(line_r, rect.center().y + 1.5),
+        );
+        // Зона захвата — только сама линия (чуть выше и ниже), чтобы клик по
+        // времени не перематывал трек.
+        let hit = line.expand2(Vec2::new(2.0, 6.0));
+        let resp = ui.interact(
+            hit,
+            egui::Id::new("mini_seek"),
+            Sense::click_and_drag(),
+        );
+        self.seek_from_pointer(&resp, hit);
+        let frac = (if self.seeking { self.pos } else { self.shown_pos() }.min(dur) as f32
+            / dur as f32)
+            .clamp(0.0, 1.0);
+        let p = ui.painter();
+        p.rect_filled(
+            line,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 46),
+        );
+        if frac > 0.0 {
+            let fw = (line.width() * frac).max(3.0);
+            let fill = Rect::from_min_size(line.min, Vec2::new(fw, line.height()));
+            p.rect_filled(fill, CornerRadius::same(2), accent());
+        }
+        let kx = line.left() + line.width() * frac;
+        let kr = if resp.hovered() || self.seeking { 4.5 } else { 3.0 };
+        p.circle_filled(egui::pos2(kx, rect.center().y), kr, TXT);
+        p.text(
+            egui::pos2(rect.left(), rect.center().y),
+            Align2::LEFT_CENTER,
+            &cur,
+            font.clone(),
+            if self.seeking { accent() } else { MUT },
+        );
+        p.text(
+            egui::pos2(rect.right(), rect.center().y),
+            Align2::RIGHT_CENTER,
+            &total,
+            font,
+            MUT,
+        );
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
     /// Всплывающая подсказка над нижней панелью (умный шафл, DJ и т.п.).
     fn toast_ui(&mut self, ctx: &egui::Context) {
         let Some((msg, at)) = self.toast.clone() else {
@@ -3701,12 +4004,12 @@ impl App {
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgb(0x15, 0x22, 0x19))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2e, 0x6b, 0x40)))
+                    .fill(mix_color(BG, accent(), 0.14))
+                    .stroke(Stroke::new(1.0_f32, accent_alpha(120)))
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(format!("✦ {msg}")).size(12.5).color(ACCENT));
+                        ui.label(RichText::new(format!("✦ {msg}")).size(12.5).color(accent()));
                     });
             });
     }
@@ -4015,6 +4318,7 @@ impl App {
         };
         enum Act {
             Play,
+            PlayNext,
             Queue,
             Playlists,
             Back,
@@ -4101,6 +4405,9 @@ impl App {
                             if menu_item(ui, "▶", "Играть", false) {
                                 act = Some(Act::Play);
                             }
+                            if menu_item(ui, "⏭", "Играть следующим", false) {
+                                act = Some(Act::PlayNext);
+                            }
                             if menu_item(ui, "+", "Добавить в очередь", false) {
                                 act = Some(Act::Queue);
                             }
@@ -4145,13 +4452,25 @@ impl App {
                     close = true;
                     self.play_from(vec![track.clone()], 0);
                 }
+                Act::PlayNext => {
+                    close = true;
+                    self.play_next_local(&track);
+                }
                 Act::Queue => {
                     close = true;
-                    if let Some(device) = self.device_id.clone() {
-                        self.ctrl(api::Req::QueueTrack {
-                            track: track.clone(),
-                            device,
-                        });
+                    if self.device_id.is_some() {
+                        // Если очередь уже загружена (панель открывали),
+                        // сразу показываем трек в конце списка; иначе просто
+                        // просим Spotify — список подтянется при открытии.
+                        if !self.queue.is_empty() || self.queue_local {
+                            self.add_to_queue_local(&track);
+                        }
+                        if let Some(device) = self.device_id.clone() {
+                            self.ctrl(api::Req::QueueTrack {
+                                track: track.clone(),
+                                device,
+                            });
+                        }
                     } else {
                         self.err = Some(
                             "Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite»"
@@ -4346,7 +4665,7 @@ impl App {
                         ui.add_space(4.0);
                     }
                     UpdState::Downloading(_) => {
-                        ui.label(RichText::new("Загрузка обновления…").size(12.0).color(ACCENT));
+                        ui.label(RichText::new("Загрузка обновления…").size(12.0).color(accent()));
                         ui.add_space(6.0);
                     }
                     UpdState::Ready(rel, _) => {
@@ -4426,7 +4745,7 @@ impl App {
                 Align2::LEFT_CENTER,
                 "spotylite",
                 FontId::proportional(19.0 * logo_scale),
-                if logo.hovered() { TXT } else { ACCENT },
+                if logo.hovered() { TXT } else { accent() },
             );
         }
         if logo
@@ -4677,7 +4996,7 @@ impl App {
                 p.rect_stroke(
                     img,
                     CornerRadius::same(radius as u8),
-                    Stroke::new((sz * 0.05).clamp(1.0, 2.0), ACCENT),
+                    Stroke::new((sz * 0.05).clamp(1.0, 2.0), accent()),
                     egui::StrokeKind::Inside,
                 );
             } else if resp.hovered() {
@@ -4692,7 +5011,7 @@ impl App {
             let star_clicked = sresp.as_ref().is_some_and(|r| r.clicked());
             if let Some(s) = &sresp {
                 let star_col = if pinned {
-                    ACCENT
+                    accent()
                 } else if s.hovered() {
                     TXT
                 } else {
@@ -4740,7 +5059,7 @@ impl App {
                 p.rect_stroke(
                     rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0_f32, ACCENT),
+                    Stroke::new(1.0_f32, accent()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -4779,7 +5098,7 @@ impl App {
                 if pinned { "★" } else { "☆" },
                 FontId::proportional(14.0),
                 if pinned {
-                    ACCENT
+                    accent()
                 } else if sresp.hovered() {
                     TXT
                 } else {
@@ -4834,16 +5153,19 @@ impl App {
             self.new_page(ui);
             return;
         }
-        if matches!(self.view, View::NowPlaying) {
-            self.now_playing_page(ui);
-            return;
-        }
-        if matches!(self.view, View::Poster) {
-            self.poster_page(ui);
-            return;
-        }
-        if matches!(self.view, View::Waves) {
-            self.waves_page(ui);
+        if is_stage(&self.view) {
+            // Плавное проявление при переходе между витринами: новый экран
+            // мягко проявляется из фона за ~0,3 с (ease-out).
+            let t = self.stage_anim.clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            ui.multiply_opacity(e);
+            if matches!(self.view, View::NowPlaying) {
+                self.now_playing_page(ui);
+            } else if matches!(self.view, View::Poster) {
+                self.poster_page(ui);
+            } else {
+                self.waves_page(ui);
+            }
             return;
         }
         let (title, subtitle) = match &self.view {
@@ -4883,7 +5205,7 @@ impl App {
                     let b = egui::Button::new(
                         RichText::new("▶  Играть всё").size(13.0).strong().color(Color32::BLACK),
                     )
-                    .fill(ACCENT)
+                    .fill(accent())
                     .min_size(Vec2::new(130.0, 32.0));
                     if ui.add(b).clicked() {
                         let list = self.sorted_list();
@@ -5194,7 +5516,7 @@ impl App {
                                         .strong()
                                         .color(Color32::BLACK),
                                 )
-                                .fill(ACCENT)
+                                .fill(accent())
                                 .corner_radius(16)
                                 .min_size(Vec2::new(112.0, 32.0));
                                 if ui.add(b).clicked() {
@@ -5219,7 +5541,7 @@ impl App {
                                     if info.following {
                                         CARD_HOVER
                                     } else {
-                                        ACCENT
+                                        accent()
                                     },
                                 ))
                                 .corner_radius(16)
@@ -5506,7 +5828,7 @@ impl App {
                             .strong()
                             .color(Color32::BLACK),
                     )
-                    .fill(ACCENT)
+                    .fill(accent())
                     .corner_radius(16)
                     .min_size(Vec2::new(130.0, 32.0));
                     if ui.add(b).clicked() {
@@ -5575,7 +5897,7 @@ impl App {
                                     RichText::new(*ver)
                                         .size(14.0)
                                         .strong()
-                                        .color(ACCENT),
+                                        .color(accent()),
                                 );
                                 ui.label(RichText::new(*when).size(11.5).color(MUT));
                             });
@@ -5583,7 +5905,7 @@ impl App {
                             for it in *items {
                                 ui.horizontal_top(|ui| {
                                     ui.label(
-                                        RichText::new("•").size(13.0).color(ACCENT),
+                                        RichText::new("•").size(13.0).color(accent()),
                                     );
                                     ui.label(
                                         RichText::new(*it)
@@ -5645,6 +5967,11 @@ impl App {
             };
             *v += (target - *v) * kk;
         }
+        // Плавное проявление новой витрины после переключения «Винил · Постер · Волны».
+        if self.stage_anim < 1.0 {
+            self.stage_anim = (self.stage_anim + dt / 0.30).min(1.0);
+            ctx.request_repaint();
+        }
         if is_stage(&self.view) {
             ctx.request_repaint();
         }
@@ -5683,7 +6010,7 @@ impl App {
                 p.rect_filled(
                     r,
                     CornerRadius::same(200),
-                    Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, a),
+                    accent_alpha(a),
                 );
             }
         }
@@ -5722,7 +6049,7 @@ impl App {
                     Color32::from_rgb(0xe4, 0xe9, 0xef)
                 };
                 let fill = if on {
-                    ACCENT
+                    accent()
                 } else {
                     Color32::from_rgba_unmultiplied(255, 255, 255, 22)
                 };
@@ -5752,7 +6079,7 @@ impl App {
                             Color32::from_rgb(0xe4, 0xe9, 0xef)
                         };
                         let fill = if on {
-                            ACCENT
+                            accent()
                         } else {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 22)
                         };
@@ -5974,7 +6301,7 @@ impl App {
         if frac > 0.0 {
             let fill_w = (line.width() * frac).max(4.0 * k);
             let fill = Rect::from_min_size(line.min, Vec2::new(fill_w, h_line));
-            p.rect_filled(fill, CornerRadius::same(rad), ACCENT);
+            p.rect_filled(fill, CornerRadius::same(rad), accent());
         }
         let kx = line.left() + line.width() * frac;
         let kr = if resp.hovered() || self.seeking {
@@ -6058,7 +6385,7 @@ impl App {
         k: f32,
     ) {
         let (status, status_col) = if playing {
-            ("●  СЕЙЧАС ИГРАЕТ", ACCENT)
+            ("●  СЕЙЧАС ИГРАЕТ", accent())
         } else {
             ("❚❚  ПАУЗА", Color32::from_rgb(0xd4, 0xdb, 0xe3))
         };
@@ -6632,7 +6959,7 @@ impl App {
                     let (tag, _) =
                         ui.allocate_exact_size(Vec2::new(118.0, 22.0), Sense::hover());
                     ui.painter()
-                        .rect_filled(tag, CornerRadius::same(11), ACCENT);
+                        .rect_filled(tag, CornerRadius::same(11), accent());
                     ui.painter().text(
                         tag.center(),
                         Align2::CENTER_CENTER,
@@ -6658,7 +6985,7 @@ impl App {
                 let (bar, _) =
                     ui.allocate_exact_size(Vec2::new(52.0, 4.0), Sense::hover());
                 ui.painter()
-                    .rect_filled(bar, CornerRadius::same(2), ACCENT);
+                    .rect_filled(bar, CornerRadius::same(2), accent());
                 ui.add_space(12.0);
                 let soft = Color32::from_rgb(0xe6, 0xeb, 0xf1);
                 if artists.is_empty() {
@@ -6775,8 +7102,8 @@ impl App {
             p,
             center,
             span * 1.7 + 40.0,
-            Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 54),
-            Color32::from_rgba_unmultiplied(0x1d, 0xb9, 0x54, 0),
+            accent_alpha(54),
+            accent_alpha(0),
         );
         // Круговой спектр: 96 столбиков, симметрично по обе стороны круга.
         let n = 96usize;
@@ -6797,7 +7124,7 @@ impl App {
             let dir = Vec2::new(a.cos(), a.sin());
             let p0 = egui::pos2(center.x + dir.x * ring, center.y + dir.y * ring);
             let p1 = egui::pos2(p0.x + dir.x * len, p0.y + dir.y * len);
-            let col = mix_color(ACCENT, cool, v * 0.85).gamma_multiply(0.42 + 0.58 * v);
+            let col = mix_color(accent(), cool, v * 0.85).gamma_multiply(0.42 + 0.58 * v);
             p.line_segment([p0, p1], Stroke::new(3.2_f32, col));
         }
         p.circle_stroke(
@@ -7104,7 +7431,7 @@ impl App {
                         .strong()
                         .color(if ready { Color32::BLACK } else { MUT }),
                     )
-                    .fill(if ready { ACCENT } else { CARD })
+                    .fill(if ready { accent() } else { CARD })
                     .corner_radius(8)
                     .min_size(Vec2::new(170.0, 32.0));
                     if ui.add_enabled(ready, btn).clicked() {
@@ -7283,7 +7610,7 @@ impl App {
                 ui.label(
                     RichText::new("У вас последняя версия.")
                         .size(12.0)
-                        .color(ACCENT),
+                        .color(accent()),
                 );
                 ui.add_space(4.0);
                 if upd_button(ui, "Проверить снова", false).clicked() {
@@ -7347,7 +7674,7 @@ impl App {
                     ))
                     .size(12.5)
                     .strong()
-                    .color(ACCENT),
+                    .color(accent()),
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -7421,7 +7748,7 @@ impl App {
                                 );
                                 let p = ui.painter();
                                 if on {
-                                    p.rect_filled(rect, CornerRadius::same(8), ACCENT);
+                                    p.rect_filled(rect, CornerRadius::same(8), accent());
                                 } else if resp.hovered() {
                                     p.rect_filled(
                                         rect,
@@ -8002,6 +8329,111 @@ impl App {
                                         restart = true;
                                     }
                                 }
+                                SettingsCat::Appearance => {
+                                    ui.label(
+                                        RichText::new("Цвет акцента")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(TXT),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Кнопки, полосы перемотки, активные вкладки, \
+                                             переключатели и подсветка.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_space(4.0);
+                                    const PRESETS: [(&str, &str); 8] = [
+                                        ("Зелёный", "#1db954"),
+                                        ("Изумруд", "#10b981"),
+                                        ("Голубой", "#38bdf8"),
+                                        ("Синий", "#4f7cff"),
+                                        ("Фиолетовый", "#8b5cf6"),
+                                        ("Розовый", "#ec4899"),
+                                        ("Оранжевый", "#f97316"),
+                                        ("Красный", "#ef4444"),
+                                    ];
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        for (name, hex) in PRESETS {
+                                            let col = parse_hex_color(hex)
+                                                .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                                                .unwrap_or(TXT);
+                                            let active = s
+                                                .accent_color
+                                                .trim()
+                                                .eq_ignore_ascii_case(hex);
+                                            let b = egui::Button::new("")
+                                                .fill(col)
+                                                .corner_radius(7)
+                                                .stroke(Stroke::new(
+                                                    if active { 2.0_f32 } else { 1.0_f32 },
+                                                    if active {
+                                                        TXT
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 36,
+                                                        )
+                                                    },
+                                                ))
+                                                .min_size(Vec2::new(34.0, 24.0));
+                                            if ui.add(b).on_hover_text(name).clicked() {
+                                                s.accent_color = hex.to_string();
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Свой цвет:").size(12.5).color(TXT),
+                                        );
+                                        let mut rgb = parse_hex_color(&s.accent_color)
+                                            .unwrap_or([0x1d, 0xb9, 0x54]);
+                                        if ui
+                                            .color_edit_button_srgb(&mut rgb)
+                                            .on_hover_text("Палитра")
+                                            .changed()
+                                        {
+                                            s.accent_color = color_hex(Color32::from_rgb(
+                                                rgb[0], rgb[1], rgb[2],
+                                            ));
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut s.accent_color)
+                                                    .desired_width(96.0)
+                                                    .font(FontId::monospace(12.5))
+                                                    .text_color(TXT)
+                                                    .hint_text("#1db954"),
+                                            )
+                                            .on_hover_text("HEX-код вида #rrggbb")
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Можно выбрать готовый цвет, открыть палитру или \
+                                             вписать HEX-код. Цвет применяется сразу.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    if parse_hex_color(&s.accent_color).is_none() {
+                                        ui.label(
+                                            RichText::new(
+                                                "HEX-код не распознан — останется прежний цвет.",
+                                            )
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(0xe6, 0x8a, 0x6a)),
+                                        );
+                                    }
+                                }
                                 SettingsCat::System => {
                                     changed |= ui
                                         .checkbox(&mut s.close_to_tray, "Закрывать окно в трей")
@@ -8010,6 +8442,46 @@ impl App {
                                         RichText::new(
                                             "Медиа-клавиши (играть/пауза, следующий, предыдущий) и значок в трее \
                                              работают всегда. Правый клик по значку — мини-плеер, управление и выход.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUT),
+                                    );
+                                    ui.add_space(8.0);
+                                    changed |= ui
+                                        .checkbox(&mut s.discord_rpc, "Discord Rich Presence")
+                                        .on_hover_text(
+                                            "Показывать в профиле Discord, что сейчас играет: \
+                                             «spotylite · Исполнитель» и время трека.",
+                                        )
+                                        .changed();
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled_ui(s.discord_rpc, |ui| {
+                                            ui.label(
+                                                RichText::new("Application ID:")
+                                                    .size(12.0)
+                                                    .color(MUT),
+                                            );
+                                            changed |= ui
+                                                .add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut s.discord_client_id,
+                                                    )
+                                                    .desired_width(190.0)
+                                                    .font(FontId::monospace(12.0))
+                                                    .text_color(TXT)
+                                                    .hint_text("числовой ID приложения"),
+                                                )
+                                                .on_hover_text(
+                                                    "Application ID из Discord Developer Portal \
+                                                     (создай приложение — ID в разделе General Information).",
+                                                )
+                                                .changed();
+                                        });
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            "Нужен запущенный Discord и Application ID созданного \
+                                             приложения. Статус появится при воспроизведении.",
                                         )
                                         .size(11.5)
                                         .color(MUT),
@@ -8073,6 +8545,8 @@ impl App {
             let new_links = year_link_ids(&s.year_links);
             self.settings = s;
             self.settings_dirty = Some(Instant::now());
+            // Цвет акцента применяем сразу, не дожидаясь сохранения на диск.
+            set_accent(&self.settings.accent_color);
             if old_links != new_links {
                 self.req(api::Req::YearPlaylists(new_links));
             }
@@ -8358,7 +8832,7 @@ impl App {
             Align2::LEFT_CENTER,
             &t.name,
             FontId::proportional(14.0),
-            if is_cur { ACCENT } else { TXT },
+            if is_cur { accent() } else { TXT },
         );
         // Имена исполнителей под названием трека кликабельны по отдельности:
         // клик открывает именно выбранного исполнителя, а не первого.
@@ -8429,7 +8903,7 @@ impl App {
             }
         }
         let hcol = if liked {
-            ACCENT
+            accent()
         } else if hresp.hovered() {
             TXT
         } else {
@@ -8513,6 +8987,64 @@ impl App {
     /// обычного интервала опроса (он специально редкий, чтобы беречь квоту).
     fn poll_soon(&mut self) {
         self.last_poll = Instant::now() - Duration::from_secs(60);
+    }
+
+    /// «Играть следующим»: поставить трек в начало локальной очереди.
+    /// Сам Spotify вставляет в очередь только в конец, поэтому порядок
+    /// держим поверх него: при смене трека `pump` сам запустит нужный.
+    fn play_next_local(&mut self, t: &api::Track) {
+        self.queue.retain(|q| q.uri != t.uri);
+        self.queue.insert(0, t.clone());
+        self.queue_local = true;
+        self.queue_force = None;
+        self.toast(format!("Играет следующим: {} — {}", t.name, t.artists));
+    }
+
+    /// «В очередь»: добавить трек в конец локального списка очереди.
+    fn add_to_queue_local(&mut self, t: &api::Track) {
+        self.queue.retain(|q| q.uri != t.uri);
+        self.queue.push(t.clone());
+        self.queue_local = true;
+        self.queue_force = None;
+    }
+
+    /// Принудительно запустить первый трек локальной очереди (Spotify сам
+    /// переключился на другой трек). Возвращает `true`, если запуск отправлен.
+    fn force_queue_front(&mut self) -> bool {
+        let Some(device) = self.device_id.clone() else {
+            return false;
+        };
+        let Some(front) = self.queue.first().cloned() else {
+            return false;
+        };
+        let uris: Vec<String> = self.queue.iter().take(100).map(|t| t.uri.clone()).collect();
+        self.queue.remove(0);
+        if self.queue.is_empty() {
+            self.queue_local = false;
+        }
+        self.dj = false;
+        self.now = Some(front.clone());
+        self.dur = front.duration_ms.max(1);
+        self.pos = 0;
+        self.pos_at = Instant::now();
+        self.playing = true;
+        self.playback_ours = true;
+        self.want_image(front.image_big.clone());
+        self.heard.push_back(front.uri.clone());
+        while self.heard.len() > 60 {
+            self.heard.pop_front();
+        }
+        self.push_recent(&front);
+        self.queue_force = Some((front.uri.clone(), Instant::now()));
+        self.ctrl(api::Req::Play {
+            device,
+            uris: Some(uris),
+            context: None,
+            offset_pos: Some(0),
+            offset_uri: None,
+        });
+        self.poll_soon();
+        true
     }
 
     /// Запросить очередь у Soloist в фоне (Web API из РФ отдаёт 403).
@@ -8627,7 +9159,7 @@ impl App {
     /// Правая панель «Очередь».
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let (title, hint) = match self.panel {
-            PanelTab::Queue => ("Очередь", "Дальше по очереди"),
+            PanelTab::Queue => ("Очередь", "Дальше по очереди · перетаскивай строки, чтобы менять порядок"),
             PanelTab::Recent => ("Недавно", "История этого приложения"),
             PanelTab::Lyrics => ("Текст песни", "Слова текущего трека"),
         };
@@ -8671,7 +9203,7 @@ impl App {
                         MUT
                     }),
                 )
-                .fill(if on { ACCENT } else { Color32::from_rgb(0x16, 0x1a, 0x20) })
+                .fill(if on { accent() } else { Color32::from_rgb(0x16, 0x1a, 0x20) })
                 .corner_radius(12)
                 .min_size(Vec2::new(0.0, 23.0));
                 if ui.add(b).clicked() && !on {
@@ -8696,16 +9228,35 @@ impl App {
     }
 
     /// Строка «обложка + название + исполнитель» для панелей.
-    fn panel_track_row(&mut self, ui: &mut egui::Ui, t: &api::Track, clickable: bool) -> bool {
+    /// `draggable` включает перетаскивание строки (для очереди), `dragged` —
+    /// подсветку строки, которую сейчас держат. Возвращает (клик, ответ).
+    fn panel_track_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &api::Track,
+        clickable: bool,
+        draggable: bool,
+        dragged: bool,
+    ) -> (bool, egui::Response) {
         let url = t.image.clone();
         self.want_image(url.clone());
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 46.0),
-            Sense::click(),
-        );
-        if resp.hovered() && clickable {
-            ui.painter()
-                .rect_filled(rect.expand2(Vec2::new(4.0, 0.0)), 6, CARD_HOVER);
+        let sense = if draggable {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), sense);
+        let row_rect = rect.expand2(Vec2::new(4.0, 0.0));
+        if dragged {
+            ui.painter().rect_filled(row_rect, 6, CARD_HOVER);
+            ui.painter().rect_stroke(
+                row_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, accent()),
+                egui::StrokeKind::Inside,
+            );
+        } else if resp.hovered() && (clickable || draggable) {
+            ui.painter().rect_filled(row_rect, 6, CARD_HOVER);
         }
         let img = Rect::from_min_size(
             egui::pos2(rect.left(), rect.top() + 4.0),
@@ -8745,12 +9296,24 @@ impl App {
         );
         if resp.secondary_clicked() {
             self.open_track_menu(ui.ctx(), t);
-            return false;
+            return (false, resp);
+        }
+        if draggable && resp.hovered() {
+            ui.ctx().set_cursor_icon(if dragged {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+            let _ = resp.clone().on_hover_text("Перетащи, чтобы изменить порядок");
         }
         if clickable {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            let clicked = resp
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            (clicked, resp)
         } else {
-            false
+            (false, resp)
         }
     }
 
@@ -8772,10 +9335,36 @@ impl App {
             .id_salt("queue_scroll")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for t in &items {
-                    self.panel_track_row(ui, t, false);
+                for (i, t) in items.iter().enumerate() {
+                    let dragged = self.queue_dragging == Some(i);
+                    let (_, resp) = self.panel_track_row(ui, t, false, true, dragged);
+                    if resp.drag_started() {
+                        self.queue_dragging = Some(i);
+                    }
+                    // Ведём строку за курсором: при наведении на соседнюю
+                    // меняем их местами сразу, на ходу (как в левой панели).
+                    if let Some(from) = self.queue_dragging {
+                        if from != i
+                            && resp.contains_pointer()
+                            && from < self.queue.len()
+                            && i < self.queue.len()
+                        {
+                            let item = self.queue.remove(from);
+                            self.queue.insert(i, item);
+                            self.queue_dragging = Some(i);
+                            self.queue_local = true;
+                            self.queue_force = None;
+                        }
+                    }
                 }
             });
+        if self.queue_dragging.is_some() {
+            if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+                self.queue_dragging = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     fn recent_list(&mut self, ui: &mut egui::Ui) {
@@ -8802,12 +9391,14 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for t in &items {
-                    if self.panel_track_row(ui, t, true) {
+                    if self.panel_track_row(ui, t, true, false, false).0 {
                         play = Some(t.uri.clone());
                     }
                 }
             });
         if let Some(uri) = play {
+            self.queue_local = false;
+            self.queue_force = None;
             if let Some(d) = self.device_id.clone() {
                 self.ctrl(api::Req::Play {
                     device: d,
@@ -8918,12 +9509,12 @@ impl App {
                     ui.painter().rect_filled(
                         rect,
                         (5.0 * z) as u8,
-                        Color32::from_rgb(0x15, 0x22, 0x19),
+                        mix_color(BG, accent(), 0.14),
                     );
                 }
                 // Дальние строки приглушены — взгляд держится за текущую.
                 let col = if on {
-                    ACCENT
+                    accent()
                 } else if let Some(c) = cur {
                     let a = match (i as isize - c as isize).unsigned_abs() {
                         1 => 0.90,
@@ -9150,7 +9741,7 @@ impl App {
                             );
                             let b = egui::Button::new(
                                 RichText::new(label).size(13.0).color(if on {
-                                    ACCENT
+                                    accent()
                                 } else {
                                     TXT
                                 }),
@@ -9248,7 +9839,7 @@ impl App {
                         sh.rect.top() + 6.0 * k,
                     ),
                     2.8 * k,
-                    Color32::from_rgb(0x7d, 0xf0, 0xa8),
+                    accent(),
                 );
             }
             if sh.on_hover_text(self.shuffle_hint()).clicked() {
@@ -9397,7 +9988,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         "DJ",
                         FontId::proportional(22.0),
-                        ACCENT,
+                        accent(),
                     );
                 } else {
                     match tex {
@@ -9436,7 +10027,7 @@ impl App {
                                 2 => "говорит..",
                                 _ => "говорит...",
                             };
-                            ui.label(RichText::new(dots).size(11.5).color(ACCENT));
+                            ui.label(RichText::new(dots).size(11.5).color(accent()));
                         } else if let Some(t) = &self.now {
                             ui.add(
                                 egui::Label::new(
@@ -9542,7 +10133,7 @@ impl App {
                             ui.painter().circle_filled(
                                 egui::pos2(sh.rect.right() - 3.0, sh.rect.top() + 4.0),
                                 2.6,
-                                Color32::from_rgb(0x7d, 0xf0, 0xa8),
+                                accent(),
                             );
                         }
                         if sh.on_hover_text(self.shuffle_hint()).clicked() {
@@ -9575,7 +10166,7 @@ impl App {
                             }),
                         )
                         .fill(if self.dj {
-                            ACCENT
+                            accent()
                         } else {
                             Color32::from_rgb(0x16, 0x1a, 0x20)
                         })
@@ -9860,7 +10451,7 @@ impl App {
             };
             let col = if played {
                 if self.playing {
-                    ACCENT
+                    accent()
                 } else {
                     Color32::from_rgb(0x1d, 0x8c, 0x4a)
                 }
@@ -9970,7 +10561,7 @@ fn paint_round_glyph(
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.5;
     let col = if active {
-        ACCENT
+        accent()
     } else if hovered {
         TXT
     } else {
@@ -10001,7 +10592,7 @@ fn paint_transport_btn(
         let col = if hovered {
             Color32::from_rgb(0x2a, 0xd8, 0x6b)
         } else {
-            ACCENT
+            accent()
         };
         p.circle_filled(c, sz * 0.5, col);
         if matches!(icon, Icon::Pause) {
@@ -10126,7 +10717,7 @@ fn paint_glass_icon(
     let c = rect.center();
     let size = rect.width().min(rect.height());
     let col = if active {
-        ACCENT
+        accent()
     } else if hovered {
         Color32::WHITE
     } else {
@@ -10305,7 +10896,7 @@ fn glass_volume_slider(ui: &mut egui::Ui, vol: &mut u8, k: f32) -> bool {
             bar.min,
             egui::pos2(hx.max(bar.left() + 2.0 * k), bar.max.y),
         );
-        p.rect_filled(filled, CornerRadius::same(rad), ACCENT);
+        p.rect_filled(filled, CornerRadius::same(rad), accent());
     }
     p.circle_filled(
         egui::pos2(hx, cy),
@@ -10506,7 +11097,7 @@ fn paint_tonearm(p: &egui::Painter, disc_rect: Rect, progress: f32, playing: boo
         r * 0.048,
         Stroke::new(1.5_f32, Color32::from_rgb(0xd7, 0xdd, 0xe4)),
     );
-    p.circle_filled(target, r * 0.016, ACCENT);
+    p.circle_filled(target, r * 0.016, accent());
     // шарнир
     p.circle_filled(pivot, r * 0.078, Color32::from_rgb(0x1b, 0x1f, 0x25));
     p.circle_stroke(
@@ -10919,7 +11510,7 @@ fn paint_backdrop_board(p: &egui::Painter, rect: Rect, dark: bool, dim: f32) {
     // Кнопки-пины, воткнутые в доску по краям.
     let pins: [(f32, f32, Color32); 6] = [
         (0.024, 0.15, Color32::from_rgb(0xd9, 0x4b, 0x45)),
-        (0.976, 0.13, Color32::from_rgb(0x1d, 0xb9, 0x54)),
+        (0.976, 0.13, accent()),
         (0.024, 0.83, Color32::from_rgb(0x4a, 0x90, 0xd9)),
         (0.976, 0.85, Color32::from_rgb(0xe6, 0xb4, 0x3c)),
         (0.42, 0.035, Color32::from_rgb(0xe6, 0xb4, 0x3c)),
@@ -11272,7 +11863,7 @@ fn icon_btn_state(
     let dark = Color32::from_rgb(0x0a, 0x0c, 0x0f);
     match icon {
         Icon::Play => {
-            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { ACCENT };
+            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { accent() };
             p.circle_filled(c, size * 0.5, col);
             let r = size * 0.19;
             p.add(egui::Shape::convex_polygon(
@@ -11286,7 +11877,7 @@ fn icon_btn_state(
             ));
         }
         Icon::Pause => {
-            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { ACCENT };
+            let col = if resp.hovered() { Color32::from_rgb(0x22, 0xd0, 0x63) } else { accent() };
             p.circle_filled(c, size * 0.5, col);
             let bw = size * 0.11;
             let bh = size * 0.32;
@@ -11303,7 +11894,7 @@ fn icon_btn_state(
         }
         Icon::Shuffle => {
             let col = if active {
-                ACCENT
+                accent()
             } else if resp.hovered() {
                 Color32::WHITE
             } else {
@@ -11340,7 +11931,7 @@ fn icon_btn_state(
         }
         Icon::Queue => {
             let col = if active {
-                ACCENT
+                accent()
             } else if resp.hovered() {
                 TXT
             } else {
@@ -11358,7 +11949,7 @@ fn icon_btn_state(
         }
         Icon::Lyrics => {
             let col = if active {
-                ACCENT
+                accent()
             } else if resp.hovered() {
                 TXT
             } else {
@@ -11374,7 +11965,7 @@ fn icon_btn_state(
         }
         Icon::Mini => {
             let col = if active {
-                ACCENT
+                accent()
             } else if resp.hovered() {
                 TXT
             } else {
@@ -11391,7 +11982,7 @@ fn icon_btn_state(
         }
         Icon::Device => {
             let col = if active {
-                ACCENT
+                accent()
             } else if resp.hovered() {
                 TXT
             } else {
@@ -11437,7 +12028,7 @@ fn icon_btn_state(
         }
         Icon::Bell => {
             let col = if active {
-                ACCENT
+                accent()
             } else if resp.hovered() {
                 TXT
             } else {
@@ -11565,7 +12156,7 @@ fn like_btn(ui: &mut egui::Ui, size: f32, liked: bool) -> egui::Response {
         if resp.hovered() {
             Color32::from_rgb(0x27, 0xd8, 0x72)
         } else {
-            ACCENT
+            accent()
         }
     } else if resp.hovered() {
         TXT
@@ -11611,7 +12202,7 @@ fn volume_slider(ui: &mut egui::Ui, vol: &mut u8) -> bool {
             filled,
             CornerRadius::same(2),
             if hovered {
-                ACCENT
+                accent()
             } else {
                 Color32::from_rgb(0x17, 0x9e, 0x46)
             },
@@ -11943,7 +12534,7 @@ fn paint_brand(painter: &egui::Painter, rect: egui::Rect, hot: bool) {
     let green = if hot {
         Color32::from_rgb(0x25, 0xd2, 0x66)
     } else {
-        ACCENT
+        accent()
     };
     let feather = FEATHER_COL;
     painter.circle_filled(c, r, green);
@@ -12007,7 +12598,7 @@ fn brand_icon(size: u32) -> egui::IconData {
                     let col = if dark && !cut && !light {
                         FEATHER_COL
                     } else {
-                        ACCENT
+                        accent()
                     };
                     sum[0] += col.r() as f32;
                     sum[1] += col.g() as f32;
@@ -12257,7 +12848,7 @@ fn style(ctx: &egui::Context) {
     v.window_fill = SIDEBAR;
     v.extreme_bg_color = Color32::from_rgb(0x1b, 0x20, 0x28);
     v.override_text_color = Some(TXT);
-    v.selection.bg_fill = ACCENT;
+    v.selection.bg_fill = accent();
     v.widgets.inactive.bg_fill = CARD;
     v.widgets.hovered.bg_fill = CARD_HOVER;
     v.widgets.active.bg_fill = CARD_HOVER;
@@ -12364,6 +12955,7 @@ impl Drop for App {
         if let Some(tx) = &self.pl_tx {
             let _ = tx.send(player::Cmd::Shutdown);
         }
+        let _ = self.discord_tx.send(discord::Cmd::Quit);
         shell::shutdown();
     }
 }
