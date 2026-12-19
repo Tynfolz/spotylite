@@ -108,11 +108,6 @@ fn data_dir() -> PathBuf {
     local_base().join("soloist").join("data")
 }
 
-/// Каталог данных Soloist (там же лежит ws.port его локального API).
-pub fn soloist_data_dir() -> PathBuf {
-    data_dir()
-}
-
 /// Прочитать состояние/очередь Soloist через его CLI (`soloist ctl`).
 /// Используется только для чтения: управление воспроизведением идёт через Web API.
 pub fn ctl_json(args: &[&str]) -> Result<serde_json::Value, String> {

@@ -300,8 +300,6 @@ pub enum Req {
         album: String,
         duration_ms: u32,
     },
-    /// Недавно прослушанные треки.
-    Recent,
     /// Новые релизы (альбомы и синглы) для звоночка.
     NewReleases,
     /// Переключить воспроизведение на выбранное устройство.
@@ -354,8 +352,6 @@ pub enum Evt {
     Player(Option<PlayerState>),
     /// Текст песни (пустые lines — не нашли).
     Lyrics(Lyrics),
-    /// Недавно прослушанные треки.
-    Recent(Vec<Track>),
     /// Новые релизы (альбомы и синглы) для звоночка.
     NewReleases(Vec<NewRelease>),
     /// Похожий трек поставлен в очередь (для подсказки в интерфейсе).
@@ -3092,31 +3088,6 @@ pub fn spawn(
                     }
                     Some(Evt::NewReleases(list))
                 }
-                Req::Recent => api
-                    .request(
-                        reqwest::Method::GET,
-                        "/me/player/recently-played?limit=50",
-                        None,
-                        None,
-                    )
-                    .map(|v| {
-                        let items = v
-                            .and_then(|v| v.get("items").cloned())
-                            .and_then(|i| i.as_array().cloned())
-                            .unwrap_or_default();
-                        let mut out: Vec<Track> = Vec::new();
-                        for it in items {
-                            let Some(t) = it.get("track").and_then(track_from) else {
-                                continue;
-                            };
-                            // Один и тот же трек мог играть несколько раз подряд.
-                            if out.last().map(|p| p.uri != t.uri).unwrap_or(true) {
-                                out.push(t);
-                            }
-                        }
-                        Some(Evt::Recent(out))
-                    })
-                    .unwrap_or_else(|e| Some(Evt::Error(e))),
                 Req::Transfer(device) => api
                     .request(
                         reqwest::Method::PUT,
