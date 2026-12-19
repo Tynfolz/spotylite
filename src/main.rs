@@ -265,8 +265,16 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "0.1.17",
+        "0.1.18",
         "сейчас",
+        &[
+            "В правой панели «Очередь» появились поиск по названию, исполнителю и альбому, кнопка «Очистить» и пункты «Убрать из очереди» и «Очистить очередь» в меню по правому клику. Убранные треки пропускаются, а после очистки воспроизведение останавливается, когда доиграет текущий трек (Spotify сам удалять из очереди не умеет).",
+            "В открытом плейлисте в меню по правому клику на треке появился пункт «Убрать из плейлиста»; сам этот плейлист больше не предлагается в «Добавить в плейлист».",
+        ],
+    ),
+    (
+        "0.1.17",
+        "ранее",
         &[
             "В настройках, в категории «Оформление», появился блок «Основной цвет»: от выбранного оттенка зависят фон окна, панели, карточки, поля, рамки и цвет текста. Доступны восемь готовых тёмных тем, палитра и HEX-код — цвет применяется сразу, без перезапуска, и сохраняется в настройках.",
             "Для светлых основных цветов интерфейс переключается на тёмный текст, а подсказки, ошибки и предупреждения подбирают контрастный оттенок; витрины «Винил», «Постер» и «Волны» остаются с тёмным фоном и светлым текстом.",
@@ -1032,6 +1040,8 @@ struct TrackMenu {
     track: api::Track,
     /// Открыт подраздел «Добавить в плейлист».
     playlists: bool,
+    /// Строка очереди, по которой кликнули правой кнопкой (для «Убрать из очереди»).
+    queue_idx: Option<usize>,
     /// Когда меню открыли — чтобы клик, которым его открыли, не закрыл его.
     opened: Instant,
 }
@@ -1375,6 +1385,11 @@ struct App {
 
     /// Фильтр по трекам внутри открытого плейлиста.
     pl_search: String,
+    /// Фильтр по трекам в правой панели «Очередь».
+    queue_filter: String,
+    /// После «Очистить очередь»: остановить воспроизведение, когда кончится
+    /// текущий трек (Spotify не умеет удалять треки из очереди сам).
+    queue_stop: bool,
     /// Диалог создания плейлиста.
     pl_dialog: bool,
     pl_name: String,
@@ -1462,6 +1477,8 @@ impl App {
             queue_local: false,
             queue_dragging: None,
             queue_force: None,
+            queue_filter: String::new(),
+            queue_stop: false,
             recent: load_recent(),
             recent_loading: false,
             lyrics: None,
@@ -2418,6 +2435,12 @@ impl App {
                     self.pl_deleting = false;
                     self.toast("Плейлист удалён");
                 }
+                api::Evt::PlaylistItemRemoved(id, uri) => {
+                    if matches!(&self.view, View::Playlist(vid, _) if *vid == id) {
+                        self.tracks.retain(|t| t.uri != uri);
+                    }
+                    self.toast("Трек убран из плейлиста");
+                }
                 api::Evt::HomeSections(s) => {
                     for sec in &s {
                         for it in &sec.items {
@@ -2634,6 +2657,19 @@ impl App {
                             self.now.as_ref().map(|n| n.uri != t.uri).unwrap_or(true);
                         let mut forced = false;
                         if changed {
+                            // «Очистить очередь»: Spotify сам удалять из очереди
+                            // не умеет, поэтому когда текущий трек доиграл и
+                            // переключился следующий — сразу ставим паузу.
+                            if self.queue_stop {
+                                self.queue_stop = false;
+                                self.queue_local = false;
+                                self.queue.clear();
+                                if let Some(d) = self.device_id.clone() {
+                                    self.ctrl(api::Req::Pause(d));
+                                }
+                                self.playing = false;
+                                self.toast("Очередь очищена — воспроизведение остановлено");
+                            }
                             self.want_image(t.image_big.clone());
                             self.heard.push_back(t.uri.clone());
                             while self.heard.len() > 60 {
@@ -2953,6 +2989,7 @@ impl App {
         self.queue_local = false;
         self.queue_force = None;
         self.queue_dragging = None;
+        self.queue_stop = false;
         self.dur = t.duration_ms;
         self.want_image(t.image_big.clone());
         self.now = Some(t.clone());
@@ -3635,8 +3672,10 @@ impl App {
     /// Медиа-клавиши «следующий» (next = true) и «предыдущий».
     fn skip_track(&mut self, next: bool) {
         if let Some(d) = self.cmd_device() {
-            // Ручной переход отменяет ожидание принудительного трека.
+            // Ручной переход отменяет ожидание принудительного трека
+            // и запланированную остановку после текущего.
             self.queue_force = None;
+            self.queue_stop = false;
             if next {
                 self.ctrl(api::Req::Next(d));
             } else {
@@ -4056,10 +4095,7 @@ impl App {
                                         ui.add_space(6.0);
                                     }
                                     if icon_btn(ui, 26.0, Icon::Prev).clicked() {
-                                        if let Some(d) = self.cmd_device() {
-                                            self.ctrl(api::Req::Prev(d));
-                                            self.poll_soon();
-                                        }
+                                        self.skip_track(false);
                                     }
                                     ui.add_space(6.0);
                                     let big = if self.playing {
@@ -4081,10 +4117,7 @@ impl App {
                                     }
                                     ui.add_space(6.0);
                                     if icon_btn(ui, 26.0, Icon::Next).clicked() {
-                                        if let Some(d) = self.cmd_device() {
-                                            self.ctrl(api::Req::Next(d));
-                                            self.poll_soon();
-                                        }
+                                        self.skip_track(true);
                                     }
                                     if extra_on {
                                         ui.add_space(8.0);
@@ -4456,7 +4489,13 @@ impl App {
     }
 
     /// Открыть контекстное меню трека в позиции курсора.
-    fn open_track_menu(&mut self, ctx: &egui::Context, t: &api::Track) {
+    /// `queue_idx` — если кликнули по строке очереди, её индекс для «Убрать из очереди».
+    fn open_track_menu(
+        &mut self,
+        ctx: &egui::Context,
+        t: &api::Track,
+        queue_idx: Option<usize>,
+    ) {
         let pos = ctx
             .input(|i| i.pointer.interact_pos())
             .unwrap_or_else(|| ctx.screen_rect().center());
@@ -4464,6 +4503,7 @@ impl App {
             pos,
             track: t.clone(),
             playlists: false,
+            queue_idx,
             opened: Instant::now(),
         });
         self.pl_menu = None;
@@ -4578,13 +4618,30 @@ impl App {
             Like,
             Copy,
             AddTo(String, String),
+            RemoveFromQueue,
+            ClearQueue,
+            RemoveFromPlaylist(String),
         }
         let track = menu.track.clone();
         let liked = self.liked.contains(&track.uri);
+        // Если мы внутри плейлиста — предложим убрать трек из него и не будем
+        // предлагать добавить в тот же плейлист (он там и так есть).
+        let cur_playlist: Option<(String, String)> = match &self.view {
+            View::Playlist(id, name) if id != "local" && !id.starts_with("local") => {
+                Some((id.clone(), name.clone()))
+            }
+            _ => None,
+        };
         let playlists: Vec<(String, String)> = self
             .playlists
             .iter()
             .filter(|p| !p.id.is_empty() && p.id != "local")
+            .filter(|p| {
+                cur_playlist
+                    .as_ref()
+                    .map(|(cid, _)| &p.id != cid)
+                    .unwrap_or(true)
+            })
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
         let mut act: Option<Act> = None;
@@ -4637,7 +4694,11 @@ impl App {
                             if playlists.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Плейлистов пока нет")
+                                    RichText::new(if cur_playlist.is_some() {
+                                        "Других плейлистов нет"
+                                    } else {
+                                        "Плейлистов пока нет"
+                                    })
                                         .size(12.0)
                                         .color(muted()),
                                 );
@@ -4666,6 +4727,22 @@ impl App {
                             }
                             if menu_item(ui, "+", "Добавить в плейлист", true) {
                                 act = Some(Act::Playlists);
+                            }
+                            if let Some((pid, _)) = &cur_playlist {
+                                // Локальные файлы Spotify не умеет убирать по URI.
+                                if !track.uri.starts_with("spotify:local:")
+                                    && menu_item(ui, "✕", "Убрать из плейлиста", false)
+                                {
+                                    act = Some(Act::RemoveFromPlaylist(pid.clone()));
+                                }
+                            }
+                            if menu.queue_idx.is_some() {
+                                if menu_item(ui, "✕", "Убрать из очереди", false) {
+                                    act = Some(Act::RemoveFromQueue);
+                                }
+                                if menu_item(ui, "", "Очистить очередь", false) {
+                                    act = Some(Act::ClearQueue);
+                                }
                             }
                             menu_sep(ui);
                             if menu_item(
@@ -4764,6 +4841,28 @@ impl App {
                         playlist_name: name,
                         uri: track.uri.clone(),
                     });
+                }
+                Act::RemoveFromPlaylist(id) => {
+                    close = true;
+                    // Проверим, что всё ещё в том самом плейлисте.
+                    if let View::Playlist(vid, name) = &self.view {
+                        if *vid == id {
+                            let name = name.clone();
+                            self.req(api::Req::RemoveFromPlaylist {
+                                playlist_id: id,
+                                playlist_name: name,
+                                uri: track.uri.clone(),
+                            });
+                        }
+                    }
+                }
+                Act::RemoveFromQueue => {
+                    close = true;
+                    self.remove_from_queue(menu.queue_idx, &track.uri);
+                }
+                Act::ClearQueue => {
+                    close = true;
+                    self.clear_queue();
                 }
             }
         }
@@ -9178,7 +9277,7 @@ impl App {
             .map(|pos| heart.contains(pos))
             .unwrap_or(false);
         if want_menu || resp.secondary_clicked() || hresp.secondary_clicked() {
-            self.open_track_menu(ui.ctx(), t);
+            self.open_track_menu(ui.ctx(), t, None);
             return false;
         }
         if let Some((aid, name)) = clicked_artist {
@@ -9247,6 +9346,7 @@ impl App {
         self.queue.insert(0, t.clone());
         self.queue_local = true;
         self.queue_force = None;
+        self.queue_stop = false;
         self.toast(format!("Играет следующим: {} — {}", t.name, t.artists));
     }
 
@@ -9256,6 +9356,45 @@ impl App {
         self.queue.push(t.clone());
         self.queue_local = true;
         self.queue_force = None;
+        self.queue_stop = false;
+    }
+
+    /// Убрать трек из очереди (правый клик по строке панели «Очередь»).
+    /// Spotify Web API не умеет удалять из очереди, поэтому ведём локальный
+    /// список: убранный трек пропускается через `force_queue_front`.
+    fn remove_from_queue(&mut self, idx: Option<usize>, uri: &str) {
+        let pos = match idx {
+            Some(i) if i < self.queue.len() && self.queue[i].uri == uri => Some(i),
+            _ => self.queue.iter().position(|q| q.uri == uri),
+        };
+        let Some(pos) = pos else {
+            return;
+        };
+        self.queue.remove(pos);
+        self.queue_local = true;
+        self.queue_force = None;
+        if self.queue.is_empty() {
+            // Убрали всё, что было дальше: остановимся после текущего трека.
+            self.queue_stop = true;
+            self.toast("Очередь пуста — после этого трека воспроизведение остановится");
+        } else {
+            self.toast("Убрано из очереди");
+        }
+    }
+
+    /// «Очистить очередь»: убрать все следующие треки и остановиться,
+    /// когда доиграет текущий.
+    fn clear_queue(&mut self) {
+        if self.queue.is_empty() && !self.queue_stop {
+            self.toast("Очередь уже пуста");
+            return;
+        }
+        self.queue.clear();
+        self.queue_local = true;
+        self.queue_force = None;
+        self.queue_dragging = None;
+        self.queue_stop = true;
+        self.toast("Очередь очищена — после этого трека воспроизведение остановится");
     }
 
     /// Принудительно запустить первый трек локальной очереди (Spotify сам
@@ -9268,6 +9407,7 @@ impl App {
             return false;
         };
         let uris: Vec<String> = self.queue.iter().take(100).map(|t| t.uri.clone()).collect();
+        self.queue_stop = false;
         self.queue.remove(0);
         if self.queue.is_empty() {
             self.queue_local = false;
@@ -9409,7 +9549,10 @@ impl App {
     /// Правая панель «Очередь».
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let (title, hint) = match self.panel {
-            PanelTab::Queue => ("Очередь", "Дальше по очереди · перетаскивай строки, чтобы менять порядок"),
+            PanelTab::Queue => (
+                "Очередь",
+                "Дальше по очереди · тяни, чтобы поменять порядок · ПКМ — убрать из очереди",
+            ),
             PanelTab::Recent => ("Недавно", "История этого приложения"),
             PanelTab::Lyrics => ("Текст песни", "Слова текущего трека"),
         };
@@ -9433,6 +9576,17 @@ impl App {
                         PanelTab::Queue => self.refresh_queue(),
                         PanelTab::Recent => self.refresh_recent(),
                         PanelTab::Lyrics => self.refresh_lyrics(),
+                    }
+                }
+                if self.panel == PanelTab::Queue && !self.queue.is_empty() {
+                    if ui
+                        .small_button("Очистить")
+                        .on_hover_text(
+                            "Убрать все следующие треки: когда доиграет текущий, воспроизведение остановится",
+                        )
+                        .clicked()
+                    {
+                        self.clear_queue();
                     }
                 }
             });
@@ -9487,6 +9641,7 @@ impl App {
         clickable: bool,
         draggable: bool,
         dragged: bool,
+        queue_idx: Option<usize>,
     ) -> (bool, egui::Response) {
         let url = t.image.clone();
         self.want_image(url.clone());
@@ -9545,7 +9700,7 @@ impl App {
             muted(),
         );
         if resp.secondary_clicked() {
-            self.open_track_menu(ui.ctx(), t);
+            self.open_track_menu(ui.ctx(), t, queue_idx);
             return (false, resp);
         }
         if draggable && resp.hovered() {
@@ -9579,15 +9734,69 @@ impl App {
             ui.label(RichText::new("Очередь пуста").size(13.0).color(muted()));
             return;
         }
-        let items = self.queue.clone();
+        // Фильтр по очереди — выручает, когда впереди десятки треков.
+        if self.queue.len() > 3 || !self.queue_filter.trim().is_empty() {
+            let filtering = !self.queue_filter.trim().is_empty();
+            ui.horizontal(|ui| {
+                let btn_w = if filtering { 26.0 } else { 0.0 };
+                let w = (ui.available_width() - btn_w - 6.0).max(60.0);
+                ui.add_sized(
+                    [w, 24.0],
+                    egui::TextEdit::singleline(&mut self.queue_filter)
+                        .hint_text("Поиск в очереди…")
+                        .margin(Vec2::new(8.0, 3.0)),
+                );
+                if filtering
+                    && ui
+                        .small_button("×")
+                        .on_hover_text("Сбросить фильтр")
+                        .clicked()
+                {
+                    self.queue_filter.clear();
+                }
+            });
+            ui.add_space(6.0);
+        }
+        let filtering = !self.queue_filter.trim().is_empty();
+        let q = self.queue_filter.trim().to_lowercase();
+        let items: Vec<(usize, api::Track)> = self
+            .queue
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, t)| !filtering || self.track_matches(t, &q))
+            .collect();
+        if items.is_empty() {
+            ui.label(
+                RichText::new("Ничего не найдено в очереди")
+                    .size(12.5)
+                    .color(muted()),
+            );
+            return;
+        }
+        if filtering {
+            ui.label(
+                RichText::new(format!("Найдено {} из {}", items.len(), self.queue.len()))
+                    .size(11.5)
+                    .color(muted()),
+            );
+            ui.label(
+                RichText::new("Пока идёт поиск, перетаскивание недоступно")
+                    .size(11.0)
+                    .color(muted()),
+            );
+            ui.add_space(4.0);
+        }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("queue_scroll")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for (i, t) in items.iter().enumerate() {
+                for (idx, t) in &items {
+                    let i = *idx;
                     let dragged = self.queue_dragging == Some(i);
-                    let (_, resp) = self.panel_track_row(ui, t, false, true, dragged);
+                    let (_, resp) =
+                        self.panel_track_row(ui, t, false, !filtering, dragged, Some(i));
                     if resp.drag_started() {
                         self.queue_dragging = Some(i);
                     }
@@ -9641,7 +9850,7 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for t in &items {
-                    if self.panel_track_row(ui, t, true, false, false).0 {
+                    if self.panel_track_row(ui, t, true, false, false, None).0 {
                         play = Some(t.uri.clone());
                     }
                 }

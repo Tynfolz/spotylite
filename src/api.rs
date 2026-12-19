@@ -274,6 +274,12 @@ pub enum Req {
         playlist_name: String,
         uri: String,
     },
+    /// Убрать трек из плейлиста пользователя.
+    RemoveFromPlaylist {
+        playlist_id: String,
+        playlist_name: String,
+        uri: String,
+    },
     /// Изменить сведения о плейлисте (название и описание).
     EditPlaylist { id: String, name: String, desc: String },
     /// Удалить плейлист (отписаться от него).
@@ -360,6 +366,8 @@ pub enum Evt {
     PlaylistUpdated(String, String, String),
     /// Плейлист удалён из библиотеки: id.
     PlaylistDeleted(String),
+    /// Трек убран из плейлиста: id плейлиста и uri трека.
+    PlaylistItemRemoved(String, String),
     /// Плейлист создан — интерфейс сразу добавляет его в список.
     PlaylistCreated(Playlist),
     /// Подписка на исполнителя изменена: id и новое состояние.
@@ -2767,6 +2775,33 @@ pub fn spawn(
                             };
                             Some(Evt::Error(msg))
                         }
+                    }
+                }
+                Req::RemoveFromPlaylist {
+                    playlist_id,
+                    playlist_name,
+                    uri,
+                } => {
+                    // С 2026 удаление идёт через /items с телом {"items":[{"uri"}]};
+                    // старый /tracks Spotify больше не принимает.
+                    let path = format!(
+                        "/playlists/{}/items",
+                        urlencoding::encode(&playlist_id)
+                    );
+                    let body = serde_json::json!({ "items": [{ "uri": uri }] });
+                    match api.request(reqwest::Method::DELETE, &path, Some(&body), None) {
+                        Ok(_) => {
+                            eprintln!("[playlist] трек убран из «{playlist_name}»");
+                            // Кэш треков плейлиста тоже чистим, иначе при
+                            // следующем открытии в течение суток трек вернётся.
+                            let key = format!("pl_{playlist_id}");
+                            if let Some((_, mut list)) = cache_load::<Vec<Track>>(&key) {
+                                list.retain(|t| t.uri != uri);
+                                cache_save(&key, &list);
+                            }
+                            Some(Evt::PlaylistItemRemoved(playlist_id, uri))
+                        }
+                        Err(e) => Some(Evt::Error(scope_hint(e, "изменить плейлист"))),
                     }
                 }
                 Req::EditPlaylist { id, name, desc } => {
