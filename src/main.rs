@@ -2,6 +2,7 @@
 
 mod api;
 mod discord;
+mod dj;
 mod net;
 mod oauth;
 mod player;
@@ -13,7 +14,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Vec2,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -265,8 +266,16 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "1.0.2",
+        "1.0.3",
         "сейчас",
+        &[
+            "Чат с DJ: зажмите кнопку DJ (в нижней панели или мини-плеере) — поверх окна откроется чат. Напишите или скажите голосом, что нужно: «включи Кино», «поставь что-нибудь весёлое», «добавь в очередь Мельницу», «пауза», «продолжи», «следующий», «предыдущий», «громче», «тише», «громкость 40», «перемешай», «умное перемешивание», «включи похожее», «мне нравится», «что играет», «включи диджея» и другое — полный список по слову «помощь». Короткий клик по DJ, как и раньше, включает Spotify DJ.",
+            "Голосовой ввод в чате: нажмите микрофон и говорите — запись с микрофона (WASAPI) и локальное распознавание речи (whisper.cpp) работают без интернет-сервисов. В первый раз плеер сам скачает распознаватель и модель (~68 МБ) в %LOCALAPPDATA%\\MoyPleer\\speech, распознанная фраза сразу отправляется DJ.",
+        ],
+    ),
+    (
+        "1.0.2",
+        "ранее",
         &[
             "В Discord Rich Presence теперь передаётся обложка трека: она показывается большой картинкой рядом с названием и исполнителем, а при наведении — название альбома. Discord сам проксирует изображение из Spotify.",
         ],
@@ -1220,6 +1229,30 @@ enum UpdState {
     Failed(String),
 }
 
+/// Сообщение в чате с DJ: от пользователя или от DJ.
+struct DjMsg {
+    user: bool,
+    text: String,
+}
+
+/// Чего DJ-чат ждёт от фонового потока Spotify.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DjPending {
+    /// Поиск по запросу «включи …»: первый результат сразу играет.
+    Play,
+    /// Поиск по запросу «добавь в очередь …»: нужен только первый результат.
+    QueueSearch,
+    /// Трек найден и отправлен в очередь Spotify.
+    Queue,
+    /// Ищем похожий трек и ставим его следующим.
+    Similar,
+}
+
+/// Как долго ждём ответа Spotify на запрос из чата, прежде чем сдаться.
+const DJ_PENDING_TIMEOUT: Duration = Duration::from_secs(20);
+/// Сколько держать кнопку DJ, чтобы открылся чат (короткий клик — Spotify DJ).
+const DJ_LONG_PRESS: Duration = Duration::from_millis(450);
+
 struct App {
     ctx: egui::Context,
     screen: Screen,
@@ -1342,6 +1375,34 @@ struct App {
     dj_talk: bool,
     /// С какого момента в «item» нет трека — чтобы не мигать на смене трека.
     dj_talk_at: Option<Instant>,
+    /// Открыт чат с DJ (оверлей поверх главного окна).
+    dj_chat: bool,
+    /// История сообщений чата с DJ.
+    dj_msgs: Vec<DjMsg>,
+    /// Текст, набранный в поле ввода чата.
+    dj_input: String,
+    /// Поставить фокус в поле ввода чата (при открытии и после отправки).
+    dj_focus: bool,
+    /// Ожидаемый ответ Spotify на запрос из чата: (что ждём, запрос, когда начали).
+    dj_pending: Option<(DjPending, String, Instant)>,
+    /// Отдельный поток Spotify для запросов из DJ-чата (поиск не тормозит остальное).
+    dj_tx: Option<Sender<api::Req>>,
+    dj_rx: Receiver<api::Evt>,
+    /// События голосового ввода (запись с микрофона, whisper, прогресс загрузки).
+    voice_tx: Sender<dj::VoiceEvt>,
+    voice_rx: Receiver<dj::VoiceEvt>,
+    /// Флаг досрочной остановки записи с микрофона.
+    voice_stop: Arc<AtomicBool>,
+    /// Идёт голосовой ввод: запись, скачивание whisper или распознавание.
+    voice_busy: bool,
+    /// Сейчас микрофон пишет звук (а не идёт распознавание).
+    voice_recording: bool,
+    /// Подпись состояния голосового ввода.
+    voice_status: Option<String>,
+    /// Когда нажали кнопку DJ (для определения долгого нажатия).
+    dj_press_at: Option<Instant>,
+    /// Долгое нажатие на DJ уже сработало — отпускание не включает DJ.
+    dj_press_used: bool,
     /// Отладочный режим `--fast`: опрашивать Spotify часто даже в фоне.
     fast_poll: bool,
     /// Видимость «светофора» в углу (плавно появляется у верхнего края).
@@ -1467,9 +1528,11 @@ impl App {
         let (_, ctrl_rx) = channel();
         let (_, search_rx) = channel();
         let (_, mix_rx) = channel();
+        let (_, dj_rx) = channel();
         let (_, pl_rx) = channel();
         let (queue_tx, queue_rx) = channel();
         let (upd_tx, upd_rx) = channel();
+        let (voice_tx, voice_rx) = channel();
         let tokens = Arc::new(Mutex::new(oauth::Tokens::default()));
         let new_releases = api::cached_new_releases();
         let mut app = Self {
@@ -1551,6 +1614,21 @@ impl App {
             dj: false,
             dj_talk: false,
             dj_talk_at: None,
+            dj_chat: false,
+            dj_msgs: Vec::new(),
+            dj_input: String::new(),
+            dj_focus: false,
+            dj_pending: None,
+            dj_tx: None,
+            dj_rx,
+            voice_tx,
+            voice_rx,
+            voice_stop: Arc::new(AtomicBool::new(false)),
+            voice_busy: false,
+            voice_recording: false,
+            voice_status: None,
+            dj_press_at: None,
+            dj_press_used: false,
             fast_poll: std::env::args().any(|a| a == "--fast"),
             title_alpha: 0.0,
             playback_ours: false,
@@ -1779,6 +1857,13 @@ impl App {
         self.mix_tx = Some(mix_tx);
         self.mix_rx = mix_ev_rx;
         api::spawn(self.tokens.clone(), mix_rx, mix_ev_tx, self.ctx.clone());
+
+        // DJ-чат: поиск по просьбам из чата не должен ждать ответа каталога
+        let (dj_tx, dj_rx) = channel();
+        let (dj_ev_tx, dj_ev_rx) = channel();
+        self.dj_tx = Some(dj_tx);
+        self.dj_rx = dj_ev_rx;
+        api::spawn(self.tokens.clone(), dj_rx, dj_ev_tx, self.ctx.clone());
 
         self.req(api::Req::Profile);
         self.req(api::Req::Playlists);
@@ -2825,6 +2910,24 @@ impl App {
             }
         }
 
+        // DJ-чат: ответы Spotify на запросы из чата.
+        let mut dj_evts = Vec::new();
+        while let Ok(e) = self.dj_rx.try_recv() {
+            dj_evts.push(e);
+        }
+        for e in dj_evts {
+            self.on_dj_evt(e);
+        }
+        // Голосовой ввод: статусы, распознанный текст и ошибки.
+        let mut voice_evts = Vec::new();
+        while let Ok(e) = self.voice_rx.try_recv() {
+            voice_evts.push(e);
+        }
+        for e in voice_evts {
+            self.on_voice_evt(e);
+        }
+        self.dj_check_pending();
+
         let mut pl_evts = Vec::new();
         while let Ok(e) = self.pl_rx.try_recv() {
             pl_evts.push(e);
@@ -2955,6 +3058,457 @@ impl App {
         self.ctrl(api::Req::Dj(device));
         self.poll_soon();
         self.toast("DJ включён — Spotify подбирает треки сам");
+    }
+
+    // ======================= DJ-чат =======================
+
+    /// Добавить сообщение DJ в историю чата.
+    fn dj_say(&mut self, text: impl Into<String>) {
+        self.dj_msgs.push(DjMsg {
+            user: false,
+            text: text.into(),
+        });
+        self.ctx.request_repaint();
+    }
+
+    /// Отправить запрос в DJ-поток Spotify.
+    fn dj_send(&self, r: api::Req) {
+        if let Some(tx) = &self.dj_tx {
+            let _ = tx.send(r);
+        }
+    }
+
+    /// Открыть чат с DJ. Если открыли из мини-плеера, показываем главное окно:
+    /// чат рисуется поверх него.
+    fn open_dj_chat(&mut self, from_mini: bool) {
+        self.dj_chat = true;
+        self.dj_focus = true;
+        self.dj_input.clear();
+        if self.dj_msgs.is_empty() {
+            self.dj_msgs.push(DjMsg {
+                user: false,
+                text: "Привет! Я DJ. Напиши или скажи голосом, что включить — например, «включи Кино» или «поставь что-нибудь для тренировки». Скажи «помощь», и я покажу всё, что умею.".into(),
+            });
+        }
+        if from_mini {
+            self.show_window();
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn close_dj_chat(&mut self) {
+        self.dj_chat = false;
+        self.dj_focus = false;
+        if self.voice_recording {
+            self.voice_stop.store(true, Ordering::Relaxed);
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Отправить текст из поля ввода чата (или распознанную голосом фразу).
+    fn dj_submit_text(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.dj_msgs.push(DjMsg {
+            user: true,
+            text: text.clone(),
+        });
+        self.dj_input.clear();
+        self.dj_focus = true;
+        self.dj_apply_text(&text);
+        self.ctx.request_repaint();
+    }
+
+    /// Нажатие на микрофон: первый раз — начать запись, второй — закончить
+    /// и отправить распознанное в чат.
+    fn dj_mic_click(&mut self) {
+        if self.voice_busy {
+            if self.voice_recording {
+                self.voice_stop.store(true, Ordering::Relaxed);
+                self.voice_recording = false;
+                self.voice_status = Some("Распознаю речь…".into());
+                self.ctx.request_repaint();
+            }
+            return;
+        }
+        self.voice_busy = true;
+        self.voice_recording = false;
+        self.voice_status = Some("Готовлю микрофон…".into());
+        self.voice_stop = Arc::new(AtomicBool::new(false));
+        dj::start_voice(self.voice_tx.clone(), self.voice_stop.clone());
+        self.ctx.request_repaint();
+    }
+
+    /// Ответ Spotify-потока на запрос из чата.
+    fn on_dj_evt(&mut self, e: api::Evt) {
+        match e {
+            api::Evt::Search(q, tracks) => {
+                let Some((kind, want, _)) = self.dj_pending.clone() else {
+                    return;
+                };
+                if want != q {
+                    return;
+                }
+                match kind {
+                    DjPending::Play => {
+                        self.dj_pending = None;
+                        if let Some(t) = tracks.first() {
+                            let (name, artists) = (t.name.clone(), t.artists.clone());
+                            self.play_from(tracks, 0);
+                            self.dj_say(format!("Включаю: {name} — {artists}"));
+                        } else {
+                            self.dj_say(format!(
+                                "Ничего не нашёл по запросу «{q}». Попробуй назвать иначе."
+                            ));
+                        }
+                    }
+                    DjPending::QueueSearch => {
+                        if let Some(t) = tracks.into_iter().next() {
+                            let Some(device) = self.cmd_device() else {
+                                self.dj_pending = None;
+                                self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                                return;
+                            };
+                            self.dj_pending =
+                                Some((DjPending::Queue, String::new(), Instant::now()));
+                            self.dj_send(api::Req::QueueTrack { track: t, device });
+                        } else {
+                            self.dj_pending = None;
+                            self.dj_say(format!(
+                                "Ничего не нашёл по запросу «{q}» — нечего добавить в очередь."
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            api::Evt::Queued(t) => {
+                let Some((kind, _, _)) = self.dj_pending.clone() else {
+                    return;
+                };
+                match kind {
+                    DjPending::Queue => {
+                        self.dj_pending = None;
+                        self.dj_say(format!("Добавил в очередь: {} — {}", t.name, t.artists));
+                    }
+                    DjPending::Similar => {
+                        self.dj_pending = None;
+                        self.dj_say(format!(
+                            "Добавил похожий трек в очередь: {} — {}",
+                            t.name, t.artists
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            api::Evt::Error(e) => {
+                if self.dj_pending.take().is_some() {
+                    self.dj_say(format!("Не получилось: {e}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// События голосового ввода: статусы, распознанный текст, ошибки.
+    fn on_voice_evt(&mut self, e: dj::VoiceEvt) {
+        match e {
+            dj::VoiceEvt::Status(s) => {
+                self.voice_status = Some(s);
+            }
+            dj::VoiceEvt::Recording => {
+                self.voice_recording = true;
+                self.voice_status = Some("Слушаю… говори, я запишу".into());
+            }
+            dj::VoiceEvt::Transcribing => {
+                self.voice_recording = false;
+                self.voice_status = Some("Распознаю речь…".into());
+            }
+            dj::VoiceEvt::Text(t) => {
+                self.voice_status = None;
+                if self.dj_chat {
+                    self.dj_submit_text(t);
+                }
+            }
+            dj::VoiceEvt::Error(e) => {
+                self.voice_status = None;
+                if self.dj_chat {
+                    self.dj_say(e);
+                }
+            }
+            dj::VoiceEvt::Done => {
+                self.voice_busy = false;
+                self.voice_recording = false;
+                self.voice_status = None;
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    /// Если Spotify слишком долго не отвечает на запрос из чата — сообщаем.
+    fn dj_check_pending(&mut self) {
+        let Some((kind, _, at)) = self.dj_pending.clone() else {
+            return;
+        };
+        if at.elapsed() < DJ_PENDING_TIMEOUT {
+            return;
+        }
+        self.dj_pending = None;
+        match kind {
+            DjPending::Play | DjPending::QueueSearch | DjPending::Queue => {
+                self.dj_say("Spotify долго не отвечает. Попробуй повторить запрос чуть позже.");
+            }
+            DjPending::Similar => {
+                self.dj_say("Не нашёл похожий трек. Попробуй назвать исполнителя или включи умное перемешивание.");
+            }
+        }
+    }
+
+    /// Выполнить разобранную просьбу из чата.
+    fn dj_apply_text(&mut self, text: &str) {
+        if let Some(dj::Intent::Queue(q)) = dj::parse_queue(text) {
+            if self.cmd_device().is_none() {
+                self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                return;
+            }
+            self.dj_pending = Some((DjPending::QueueSearch, q.clone(), Instant::now()));
+            self.dj_send(api::Req::Search(q.clone()));
+            self.dj_say(format!("Ищу: «{q}»…"));
+            return;
+        }
+        match dj::parse(text) {
+            dj::Intent::Play(q) => {
+                if self.cmd_device().is_none() {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                    return;
+                }
+                self.dj_pending = Some((DjPending::Play, q.clone(), Instant::now()));
+                self.dj_send(api::Req::Search(q.clone()));
+                self.dj_say(format!("Ищу: «{q}»…"));
+            }
+            dj::Intent::Queue(q) => {
+                if self.cmd_device().is_none() {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                    return;
+                }
+                self.dj_pending = Some((DjPending::QueueSearch, q.clone(), Instant::now()));
+                self.dj_send(api::Req::Search(q.clone()));
+                self.dj_say(format!("Ищу: «{q}»…"));
+            }
+            dj::Intent::Like => self.dj_like(true),
+            dj::Intent::Unlike => self.dj_like(false),
+            dj::Intent::Pause => {
+                if !self.playing {
+                    self.dj_say("Уже на паузе.");
+                } else if let Some(d) = self.cmd_device() {
+                    self.ctrl(api::Req::Pause(d));
+                    self.playing = false;
+                    self.pos_at = Instant::now();
+                    self.poll_soon();
+                    self.dj_say("Ставлю на паузу.");
+                } else {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                }
+            }
+            dj::Intent::Resume => {
+                if self.playing {
+                    self.dj_say("Музыка уже играет.");
+                } else if let Some(d) = self.cmd_device() {
+                    self.ctrl(api::Req::Resume(d));
+                    self.playing = true;
+                    self.pos_at = Instant::now();
+                    self.poll_soon();
+                    self.dj_say("Продолжаю.");
+                } else {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                }
+            }
+            dj::Intent::Next => {
+                if self.cmd_device().is_some() {
+                    self.skip_track(true);
+                    self.dj_say("Включаю следующий трек.");
+                } else {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                }
+            }
+            dj::Intent::Prev => {
+                if self.cmd_device().is_some() {
+                    self.skip_track(false);
+                    self.dj_say("Возвращаю предыдущий трек.");
+                } else {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                }
+            }
+            dj::Intent::SetVolume(n) => {
+                let n = n.min(100);
+                self.set_volume(n);
+                self.dj_say(format!("Громкость: {n}%."));
+            }
+            dj::Intent::VolumeUp => {
+                let v = (self.volume as u16 + 8).min(100) as u8;
+                self.set_volume(v);
+                self.dj_say(format!("Делаю громче: {v}%."));
+            }
+            dj::Intent::VolumeDown => {
+                let v = self.volume.saturating_sub(8);
+                self.set_volume(v);
+                self.dj_say(format!("Делаю тише: {v}%."));
+            }
+            dj::Intent::ShuffleOn => self.dj_set_shuffle(ShuffleMode::On),
+            dj::Intent::ShuffleOff => self.dj_set_shuffle(ShuffleMode::Off),
+            dj::Intent::SmartShuffle => self.dj_set_shuffle(ShuffleMode::Smart),
+            dj::Intent::Similar => {
+                let Some(t) = self.now.clone() else {
+                    self.dj_say("Сейчас ничего не играет — не от чего искать похожее.");
+                    return;
+                };
+                let Some(device) = self.cmd_device() else {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                    return;
+                };
+                let artist = t
+                    .artists
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                self.smart_mark = 0;
+                self.last_pick = Instant::now();
+                self.dj_pending = Some((DjPending::Similar, String::new(), Instant::now()));
+                self.dj_send(api::Req::Similar {
+                    device,
+                    artist,
+                    current: t.uri.clone(),
+                    heard: self.heard.iter().cloned().collect(),
+                });
+                self.dj_say("Ищу похожий трек…");
+            }
+            dj::Intent::Dj => {
+                if self.dj {
+                    self.dj_say("Spotify DJ уже играет.");
+                } else if self.cmd_device().is_some() {
+                    self.start_dj();
+                    self.dj_say("Включаю Spotify DJ — он сам подбирает треки и делает переходы.");
+                } else {
+                    self.dj_say("Звук ещё не подключён: открой Spotify и выбери устройство «Spotylite».");
+                }
+            }
+            dj::Intent::WhatPlaying => {
+                let msg = match &self.now {
+                    Some(t) => format!(
+                        "Сейчас {}: {} — {} (альбом «{}»).",
+                        if self.playing { "играет" } else { "на паузе" },
+                        t.name,
+                        t.artists,
+                        t.album
+                    ),
+                    None => "Сейчас ничего не играет. Скажи, что включить, — например, «включи Кино».".into(),
+                };
+                self.dj_say(msg);
+            }
+            dj::Intent::Help => self.dj_say(
+                "Я понимаю обычные фразы — их можно написать или сказать голосом:\n\
+                 • «включи Кино», «поставь что-нибудь весёлое», «включи джаз»\n\
+                 • «добавь в очередь Мельницу»\n\
+                 • «пауза», «продолжи», «следующий», «предыдущий»\n\
+                 • «громкость 40», «громче», «тише», «выключи звук»\n\
+                 • «перемешай», «умное перемешивание», «выключи шафл»\n\
+                 • «включи похожее», «включи диджея»\n\
+                 • «мне нравится», «убери из любимых»\n\
+                 • «что играет»",
+            ),
+            dj::Intent::Greeting => {
+                self.dj_say("Привет! Скажи, что включить, или спроси «что играет».");
+            }
+            dj::Intent::Thanks => self.dj_say("Пожалуйста! Обращайся."),
+        }
+    }
+
+    /// Поставить или снять лайк с текущего трека по просьбе из чата.
+    fn dj_like(&mut self, like: bool) {
+        let Some(t) = self.now.clone() else {
+            self.dj_say("Сейчас ничего не играет — нечего добавлять в любимые.");
+            return;
+        };
+        if self.liked.contains(&t.uri) == like {
+            if like {
+                self.dj_say(format!("«{}» уже в любимых.", t.name));
+            } else {
+                self.dj_say(format!("«{}» и так не в любимых.", t.name));
+            }
+            return;
+        }
+        self.req(api::Req::ToggleLike(t.uri.clone(), like));
+        if like {
+            self.dj_say(format!("Добавил в любимые: {} — {}", t.name, t.artists));
+        } else {
+            self.dj_say(format!("Убрал из любимых: {} — {}", t.name, t.artists));
+        }
+    }
+
+    /// Включить конкретный режим перемешивания по просьбе из чата.
+    fn dj_set_shuffle(&mut self, mode: ShuffleMode) {
+        if self.dj {
+            self.dj_say("В режиме Spotify DJ очередь подбирает сам Spotify — перемешивание недоступно.");
+            return;
+        }
+        if self.shuffle == mode {
+            self.dj_say(match mode {
+                ShuffleMode::Off => "Перемешивание уже выключено.",
+                ShuffleMode::On => "Обычное перемешивание уже включено.",
+                ShuffleMode::Smart => "Умное перемешивание уже включено.",
+            });
+            return;
+        }
+        self.shuffle = mode;
+        self.smart_mark = 0;
+        if self.playback_ours {
+            if let Some(d) = self.cmd_device() {
+                self.ctrl(api::Req::Shuffle(d, mode.is_on()));
+                self.poll_soon();
+            }
+        }
+        self.dj_say(match mode {
+            ShuffleMode::Off => "Выключил перемешивание.",
+            ShuffleMode::On => "Включил обычное перемешивание.",
+            ShuffleMode::Smart => {
+                "Включил умное перемешивание — в очередь будут подмешиваться похожие треки."
+            }
+        });
+    }
+
+    /// Кнопка DJ: короткий клик включает Spotify DJ, долгое нажатие
+    /// открывает чат с DJ. `from_mini` — кнопка в мини-плеере.
+    fn dj_button(&mut self, resp: &egui::Response, from_mini: bool) {
+        let down = resp.is_pointer_button_down_on();
+        if down {
+            let pressed_now = self.ctx.input(|i| i.pointer.primary_pressed());
+            if pressed_now || self.dj_press_at.is_none() {
+                self.dj_press_at = Some(Instant::now());
+                self.dj_press_used = false;
+            }
+            if !self.dj_press_used {
+                let long = self
+                    .dj_press_at
+                    .map(|t| t.elapsed() >= DJ_LONG_PRESS)
+                    .unwrap_or(false);
+                if long {
+                    self.dj_press_used = true;
+                    self.open_dj_chat(from_mini);
+                } else {
+                    self.ctx.request_repaint_after(Duration::from_millis(25));
+                }
+            }
+        } else {
+            self.dj_press_at = None;
+            let used = std::mem::take(&mut self.dj_press_used);
+            if resp.clicked() && !used {
+                self.start_dj();
+            }
+        }
     }
 
     /// Треки текущего списка в выбранном порядке.
@@ -4170,15 +4724,10 @@ impl App {
                                         })
                                         .corner_radius(11)
                                         .min_size(Vec2::new(34.0, 22.0));
-                                        if ui
-                                            .add(dj)
-                                            .on_hover_text(
-                                                "DJ — Spotify подбирает и миксует треки сам",
-                                            )
-                                            .clicked()
-                                        {
-                                            self.start_dj();
-                                        }
+                                        let dj = ui.add(dj).on_hover_text(
+                                            "DJ: клик — включить Spotify DJ, зажать — открыть чат с DJ",
+                                        );
+                                        self.dj_button(&dj, true);
                                     }
                                     ui.add_space(
                                         (ui.available_width() - 24.0).max(6.0),
@@ -4305,6 +4854,319 @@ impl App {
             muted(),
         );
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
+    /// Оверлей чата с DJ: затемнение и окно чата по центру.
+    fn dj_chat_ui(&mut self, ctx: &egui::Context) {
+        if !self.dj_chat {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.close_dj_chat();
+            return;
+        }
+        let screen = ctx.screen_rect();
+        // Затемнение: клик мимо окна закрывает чат.
+        let mut dim_clicked = false;
+        egui::Area::new(egui::Id::new("dj_chat_dim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(165));
+                if resp.clicked() {
+                    dim_clicked = true;
+                }
+            });
+        if dim_clicked {
+            self.close_dj_chat();
+            return;
+        }
+
+        let w = 486.0_f32.min(screen.width() - 32.0).max(300.0);
+        let h = 610.0_f32.min(screen.height() - 32.0).max(320.0);
+        let pos = egui::pos2(screen.center().x - w / 2.0, screen.center().y - h / 2.0);
+        let head_h = 62.0_f32;
+        let footer_h = 98.0_f32;
+        let list_h = (h - head_h - footer_h).max(80.0);
+
+        let mut close = false;
+        let mut submit: Option<String> = None;
+        let mut mic_clicked = false;
+        let mut enter_pressed = false;
+
+        egui::Area::new(egui::Id::new("dj_chat"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(sidebar())
+                    .stroke(Stroke::new(1.0_f32, stroke_col()))
+                    .corner_radius(18)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(egui::Margin::same(0))
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.set_height(h);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                        // ---------- шапка ----------
+                        let (head, _) =
+                            ui.allocate_exact_size(Vec2::new(w, head_h), Sense::hover());
+                        {
+                            let p = ui.painter();
+                            let av = egui::pos2(head.left() + 36.0, head.center().y);
+                            p.circle_filled(av, 18.0, accent());
+                            p.text(
+                                av,
+                                Align2::CENTER_CENTER,
+                                "DJ",
+                                FontId::proportional(12.0),
+                                on_accent(),
+                            );
+                            p.text(
+                                egui::pos2(av.x + 28.0, head.center().y - 9.0),
+                                Align2::LEFT_CENTER,
+                                "DJ",
+                                FontId::proportional(16.0),
+                                txt(),
+                            );
+                            p.text(
+                                egui::pos2(av.x + 28.0, head.center().y + 10.0),
+                                Align2::LEFT_CENTER,
+                                "скажи или напиши, что включить",
+                                FontId::proportional(11.5),
+                                muted(),
+                            );
+                            p.line_segment(
+                                [
+                                    egui::pos2(head.left() + 16.0, head.bottom() - 0.5),
+                                    egui::pos2(head.right() - 16.0, head.bottom() - 0.5),
+                                ],
+                                Stroke::new(1.0_f32, stroke_col()),
+                            );
+                        }
+                        let xr = Rect::from_center_size(
+                            egui::pos2(head.right() - 32.0, head.center().y),
+                            Vec2::splat(30.0),
+                        );
+                        let xresp =
+                            ui.interact(xr, egui::Id::new("dj_chat_close"), Sense::click());
+                        {
+                            let c = xr.center();
+                            let r = 5.0;
+                            let p = ui.painter();
+                            if xresp.hovered() {
+                                p.circle_filled(c, 13.0, card_hover());
+                            }
+                            let st = Stroke::new(
+                                1.8_f32,
+                                if xresp.hovered() { txt() } else { muted() },
+                            );
+                            p.line_segment(
+                                [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+                                st,
+                            );
+                            p.line_segment(
+                                [egui::pos2(c.x + r, c.y - r), egui::pos2(c.x - r, c.y + r)],
+                                st,
+                            );
+                        }
+                        if xresp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            close = true;
+                        }
+
+                        // ---------- переписка ----------
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(16, 0))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("dj_chat_scroll")
+                                    .max_height(list_h)
+                                    .min_scrolled_height(list_h)
+                                    .auto_shrink([false, false])
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                        ui.add_space(14.0);
+                                        let bubble_max = (w - 32.0) * 0.78;
+                                        for m in &self.dj_msgs {
+                                            let align = if m.user {
+                                                egui::Align::Max
+                                            } else {
+                                                egui::Align::Min
+                                            };
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(ui.available_width(), 0.0),
+                                                egui::Layout::top_down(align),
+                                                |ui| {
+                                                    egui::Frame::NONE
+                                                        .fill(if m.user {
+                                                            accent()
+                                                        } else {
+                                                            card()
+                                                        })
+                                                        .stroke(if m.user {
+                                                            Stroke::NONE
+                                                        } else {
+                                                            Stroke::new(1.0_f32, stroke_col())
+                                                        })
+                                                        .corner_radius(13)
+                                                        .inner_margin(egui::Margin::symmetric(12, 8))
+                                                        .show(ui, |ui| {
+                                                            ui.set_max_width(bubble_max);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&m.text)
+                                                                        .size(13.5)
+                                                                        .color(if m.user {
+                                                                            on_accent()
+                                                                        } else {
+                                                                            txt()
+                                                                        }),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                },
+                                            );
+                                            ui.add_space(8.0);
+                                        }
+                                        ui.add_space(4.0);
+                                    });
+                            });
+
+                        // ---------- ввод ----------
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w, footer_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(w);
+                                {
+                                    let (line, _) = ui
+                                        .allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(line.left() + 16.0, line.center().y),
+                                            egui::pos2(line.right() - 16.0, line.center().y),
+                                        ],
+                                        Stroke::new(1.0_f32, stroke_col()),
+                                    );
+                                }
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                                    ui.add_space(16.0);
+                                    let level = f32::from_bits(
+                                        dj::VOICE_LEVEL.load(Ordering::Relaxed),
+                                    );
+                                    let mic = dj_mic_btn(
+                                        ui,
+                                        38.0,
+                                        self.voice_recording,
+                                        self.voice_busy,
+                                        level,
+                                    );
+                                    let mic = mic.on_hover_text(if self.voice_recording {
+                                        "Закончить запись"
+                                    } else if self.voice_busy {
+                                        "Идёт распознавание речи…"
+                                    } else {
+                                        "Сказать голосом"
+                                    });
+                                    if mic.clicked() {
+                                        mic_clicked = true;
+                                    }
+                                    let input_w =
+                                        (w - 16.0 * 2.0 - 38.0 * 2.0 - 8.0 * 2.0 - 20.0).max(80.0);
+                                    let edit = egui::TextEdit::singleline(&mut self.dj_input)
+                                        .hint_text("Напиши DJ, что включить…")
+                                        .font(FontId::proportional(13.5))
+                                        .desired_width(input_w)
+                                        .margin(Vec2::new(10.0, 10.0));
+                                    let eresp = ui.add(edit);
+                                    if self.dj_focus {
+                                        eresp.request_focus();
+                                        self.dj_focus = false;
+                                    }
+                                    if eresp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        enter_pressed = true;
+                                    }
+                                    let can = !self.dj_input.trim().is_empty();
+                                    let send = dj_send_btn(ui, 38.0, can)
+                                        .on_hover_text("Отправить (Enter)");
+                                    if send.clicked() && can {
+                                        submit = Some(self.dj_input.trim().to_string());
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add_space(18.0);
+                                    if self.voice_busy || self.voice_status.is_some() {
+                                        let st =
+                                            self.voice_status.clone().unwrap_or_default();
+                                        ui.label(RichText::new(st).size(11.5).color(accent()));
+                                        if self.voice_recording {
+                                            ui.label(
+                                                RichText::new(
+                                                    "· нажми микрофон ещё раз, чтобы закончить",
+                                                )
+                                                .size(11.5)
+                                                .color(muted()),
+                                            );
+                                        }
+                                    } else if self.dj_pending.is_some() {
+                                        ui.label(
+                                            RichText::new("DJ выполняет запрос…")
+                                                .size(11.5)
+                                                .color(muted()),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Enter — отправить · Esc — закрыть")
+                                                .size(11.5)
+                                                .color(faint()),
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                    });
+            });
+
+        if close {
+            self.close_dj_chat();
+            return;
+        }
+        if enter_pressed {
+            let text = self.dj_input.trim().to_string();
+            if !text.is_empty() {
+                submit = Some(text);
+            } else {
+                self.dj_focus = true;
+            }
+        }
+        if mic_clicked {
+            self.dj_mic_click();
+        }
+        if let Some(text) = submit {
+            self.dj_submit_text(text);
+        }
+        if self.voice_busy {
+            ctx.request_repaint_after(Duration::from_millis(70));
+        }
     }
 
     /// Всплывающая подсказка над нижней панелью (умный шафл, DJ и т.п.).
@@ -10329,13 +11191,10 @@ impl App {
                 self.cycle_shuffle();
             }
             // DJ.
-            let dj = glass_glyph_btn(ui, sz, "DJ", self.dj);
-            if dj
-                .on_hover_text("DJ — Spotify подбирает и миксует треки сам")
-                .clicked()
-            {
-                self.start_dj();
-            }
+            let dj = glass_glyph_btn(ui, sz, "DJ", self.dj).on_hover_text(
+                "DJ: клик — включить Spotify DJ, зажать — открыть чат с DJ",
+            );
+            self.dj_button(&dj, false);
             // Очередь.
             let q_on = self.queue_open && self.panel == PanelTab::Queue;
             if glass_icon_toggle(ui, sz, Icon::Queue, q_on)
@@ -10655,13 +11514,10 @@ impl App {
                         })
                         .corner_radius(13)
                         .min_size(Vec2::new(38.0, 26.0));
-                        if ui
-                            .add(dj)
-                            .on_hover_text("DJ — Spotify подбирает и миксует треки сам")
-                            .clicked()
-                        {
-                            self.start_dj();
-                        }
+                        let dj = ui.add(dj).on_hover_text(
+                            "DJ: клик — включить Spotify DJ, зажать — открыть чат с DJ",
+                        );
+                        self.dj_button(&dj, false);
                         ui.add_space(8.0);
                         let q = icon_btn_state(
                             ui,
@@ -12317,6 +13173,144 @@ fn hash01(i: u32) -> f32 {
     (x & 0xffff) as f32 / 65535.0
 }
 
+/// Круглая кнопка микрофона в чате с DJ. При записи — акцент с квадратом
+/// «стоп» и пульсацией от громкости, при распознавании — дуга загрузки.
+fn dj_mic_btn(
+    ui: &mut egui::Ui,
+    size: f32,
+    recording: bool,
+    busy: bool,
+    level: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let c = rect.center();
+    let r = size * 0.5;
+    if recording {
+        let lv = (level * 7.0).clamp(0.0, 1.0);
+        p.circle_stroke(c, r + 1.5 + lv * 3.5, Stroke::new(1.5_f32, accent_alpha(120)));
+        p.circle_filled(c, r, accent());
+    } else if busy {
+        p.circle_filled(c, r, card());
+        p.circle_stroke(c, r, Stroke::new(1.0_f32, accent_alpha(170)));
+    } else {
+        p.circle_filled(c, r, if resp.hovered() { card_hover() } else { card() });
+        p.circle_stroke(
+            c,
+            r,
+            Stroke::new(
+                1.0_f32,
+                if resp.hovered() { accent() } else { stroke_col() },
+            ),
+        );
+    }
+    let col = if recording {
+        on_accent()
+    } else if busy || resp.hovered() {
+        accent()
+    } else {
+        txt()
+    };
+    if recording {
+        let s = size * 0.22;
+        p.rect_filled(
+            Rect::from_center_size(c, Vec2::splat(s)),
+            CornerRadius::same(2),
+            col,
+        );
+    } else if busy {
+        let rr = size * 0.19;
+        let t = (ui.input(|i| i.time) as f32) * 5.0;
+        let pts: Vec<egui::Pos2> = (0..=22)
+            .map(|i| {
+                let a = t + i as f32 / 22.0 * std::f32::consts::TAU * 0.78;
+                egui::pos2(c.x + a.cos() * rr, c.y + a.sin() * rr)
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, col)));
+    } else {
+        // Микрофон: капсула, дужка и ножка.
+        let w = Stroke::new(1.7_f32, col);
+        let cap = Rect::from_center_size(
+            egui::pos2(c.x, c.y - size * 0.05),
+            Vec2::new(size * 0.20, size * 0.34),
+        );
+        p.rect_filled(cap, CornerRadius::same((size * 0.10) as u8), col);
+        let r2 = size * 0.23;
+        let arc: Vec<egui::Pos2> = (0..=16)
+            .map(|i| {
+                let a = std::f32::consts::PI * (0.06 + 0.88 * i as f32 / 16.0);
+                egui::pos2(
+                    c.x - a.cos() * r2,
+                    c.y + size * 0.02 + a.sin() * r2 * 0.72,
+                )
+            })
+            .collect();
+        p.add(egui::Shape::line(arc, w));
+        p.line_segment(
+            [
+                egui::pos2(c.x, c.y + size * 0.02 + r2 * 0.72),
+                egui::pos2(c.x, c.y + size * 0.31),
+            ],
+            w,
+        );
+        p.line_segment(
+            [
+                egui::pos2(c.x - size * 0.13, c.y + size * 0.31),
+                egui::pos2(c.x + size * 0.13, c.y + size * 0.31),
+            ],
+            w,
+        );
+    }
+    resp
+}
+
+/// Круглая кнопка отправки сообщения в чате с DJ (стрелка вправо).
+fn dj_send_btn(ui: &mut egui::Ui, size: f32, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let resp = resp.on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    });
+    let p = ui.painter();
+    let c = rect.center();
+    let r = size * 0.5;
+    let fill = if !enabled {
+        card()
+    } else if resp.hovered() {
+        accent_light()
+    } else {
+        accent()
+    };
+    p.circle_filled(c, r, fill);
+    if !enabled {
+        p.circle_stroke(c, r, Stroke::new(1.0_f32, stroke_col()));
+    }
+    let col = if enabled { on_accent() } else { muted() };
+    let w = Stroke::new(2.0_f32, col);
+    p.line_segment(
+        [egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x + 6.0, c.y)],
+        w,
+    );
+    p.line_segment(
+        [
+            egui::pos2(c.x + 1.5, c.y - 4.5),
+            egui::pos2(c.x + 6.0, c.y),
+        ],
+        w,
+    );
+    p.line_segment(
+        [
+            egui::pos2(c.x + 1.5, c.y + 4.5),
+            egui::pos2(c.x + 6.0, c.y),
+        ],
+        w,
+    );
+    resp
+}
+
 fn icon_btn(ui: &mut egui::Ui, size: f32, icon: Icon) -> egui::Response {
     icon_btn_state(ui, size, icon, false)
 }
@@ -13405,6 +14399,9 @@ impl eframe::App for App {
         }
         if self.screen == Screen::Main && self.mini_open {
             self.mini_player(ctx);
+        }
+        if self.screen == Screen::Main && self.dj_chat {
+            self.dj_chat_ui(ctx);
         }
         if self.screen == Screen::Main {
             let now = Instant::now();
