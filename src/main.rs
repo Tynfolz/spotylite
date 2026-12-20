@@ -266,8 +266,16 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "1.0.3",
+        "1.0.4",
         "сейчас",
+        &[
+            "Предзагрузка следующего трека: пока играет текущий трек, плеер заранее узнаёт, что будет дальше, и загружает обложку следующего трека в кэш.",
+            "Мгновенное переключение в конце трека: следующий трек с уже готовой обложкой появляется в интерфейсе сразу, без задержки и мигания. Момент окончания считается по настоящей длительности воспроизведения Soloist, а когда Spotify подтверждает переход, подтягиваются история прослушивания и очередь. В режиме Spotify DJ трек по-прежнему переключает сам DJ.",
+        ],
+    ),
+    (
+        "1.0.3",
+        "ранее",
         &[
             "Чат с DJ: зажмите кнопку DJ (в нижней панели или мини-плеере) — поверх окна откроется чат. Напишите или скажите голосом, что нужно: «включи Кино», «поставь что-нибудь весёлое», «добавь в очередь Мельницу», «пауза», «продолжи», «следующий», «предыдущий», «громче», «тише», «громкость 40», «перемешай», «умное перемешивание», «включи похожее», «мне нравится», «что играет», «включи диджея» и другое — полный список по слову «помощь». Короткий клик по DJ, как и раньше, включает Spotify DJ.",
             "Голосовой ввод в чате: нажмите микрофон и говорите — запись с микрофона (WASAPI) и локальное распознавание речи (whisper.cpp) работают без интернет-сервисов. В первый раз плеер сам скачает распознаватель и модель (~68 МБ) в %LOCALAPPDATA%\\MoyPleer\\speech, распознанная фраза сразу отправляется DJ.",
@@ -1290,6 +1298,19 @@ struct App {
     /// Какой трек мы только что принудительно запустили из локальной
     /// очереди и когда — чтобы старые события состояния не откатывали его.
     queue_force: Option<(String, Instant)>,
+    /// Ближайшие треки очереди Soloist — чтобы заранее знать следующий трек.
+    upcoming: Vec<api::Track>,
+    upcoming_tx: Sender<(Vec<api::Track>, Option<(String, u32)>)>,
+    upcoming_rx: Receiver<(Vec<api::Track>, Option<(String, u32)>)>,
+    upcoming_pending: bool,
+    /// Настоящая длительность воспроизведения текущего трека по Soloist:
+    /// (uri трека, мс). Оценка конца трека для предзагрузки идёт по ней.
+    real_dur: Option<(String, u32)>,
+    /// Когда последний раз запрашивали очередь Soloist.
+    upcoming_at: Instant,
+    /// Следующий трек показан оптимистично в конце текущего и ждёт
+    /// подтверждения из Evt::Player: (его uri, uri прежнего трека, когда).
+    pending_confirm: Option<(String, String, Instant)>,
     /// Недавно прослушанные треки (Web API).
     recent: Vec<api::Track>,
     recent_loading: bool,
@@ -1521,6 +1542,32 @@ struct App {
 }
 
 impl App {
+    /// Трек из очереди Soloist → обычный `api::Track` (как его отдаёт Web API,
+    /// только без id исполнителей/альбома — их добавит подтверждение).
+    fn track_from_queue_item(q: player::QueueItem) -> api::Track {
+        let artist_names: Vec<String> = q
+            .artists
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        api::Track {
+            uri: q.uri,
+            name: q.name,
+            artists: q.artists,
+            album: q.album,
+            image: q.image.clone(),
+            image_big: q.image_big.or(q.image),
+            duration_ms: q.duration_ms,
+            release_year: None,
+            artist_id: None,
+            artist_names,
+            artist_ids: Vec::new(),
+            album_id: None,
+            explicit: false,
+        }
+    }
+
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         style(&cc.egui_ctx);
         let (auth_tx, auth_rx) = channel();
@@ -1531,6 +1578,7 @@ impl App {
         let (_, dj_rx) = channel();
         let (_, pl_rx) = channel();
         let (queue_tx, queue_rx) = channel();
+        let (upcoming_tx, upcoming_rx) = channel();
         let (upd_tx, upd_rx) = channel();
         let (voice_tx, voice_rx) = channel();
         let tokens = Arc::new(Mutex::new(oauth::Tokens::default()));
@@ -1562,6 +1610,13 @@ impl App {
             queue_local: false,
             queue_dragging: None,
             queue_force: None,
+            upcoming: Vec::new(),
+            upcoming_tx,
+            upcoming_rx,
+            upcoming_pending: false,
+            real_dur: None,
+            upcoming_at: Instant::now() - Duration::from_secs(60),
+            pending_confirm: None,
             queue_filter: String::new(),
             queue_stop: false,
             recent: load_recent(),
@@ -2701,6 +2756,43 @@ impl App {
                             continue;
                         }
                     }
+                    // Оптимистично показанный следующий трек (в конце
+                    // текущего) ждёт подтверждения. Устаревшее состояние
+                    // с доигравшим прежним треком пропускаем, чтобы не
+                    // откатывать UI назад; тот же трек — подтверждаем;
+                    // другой — отменяем оптимистичный показ.
+                    let mut confirm_track = false;
+                    if let Some((new_uri, prev_uri, at)) = self.pending_confirm.clone() {
+                        let got = s.track.as_ref().map(|t| t.uri.as_str());
+                        // Прежний трек в первые секунды после оптимистичного
+                        // переключения — это, скорее всего, запоздавший ответ
+                        // на опрос, отправленный ещё до конца трека (длительность
+                        // в Web API длиннее настоящей, поэтому по позиции это
+                        // никак не отличить). Пропускаем такие состояния, чтобы
+                        // UI не откатывался назад и не дублировал историю.
+                        let stale_prev = got == Some(prev_uri.as_str())
+                            && at.elapsed() < Duration::from_secs(3);
+                        if stale_prev {
+                            // Следующий опрос уйдёт сразу: last_poll ещё старый.
+                            continue;
+                        }
+                        match got {
+                            Some(u) if u == new_uri => {
+                                confirm_track = true;
+                                self.pending_confirm = None;
+                            }
+                            Some(_) => {
+                                self.pending_confirm = None;
+                            }
+                            None => {
+                                // Трека пока нет (например, говорит DJ) — ждём,
+                                // но не бесконечно.
+                                if at.elapsed() >= Duration::from_secs(8) {
+                                    self.pending_confirm = None;
+                                }
+                            }
+                        }
+                    }
                     self.playing = s.playing;
                     self.playback_ours =
                         s.active_device.is_some() && s.active_device == self.device_id;
@@ -2763,7 +2855,10 @@ impl App {
                         let changed =
                             self.now.as_ref().map(|n| n.uri != t.uri).unwrap_or(true);
                         let mut forced = false;
-                        if changed {
+                        if changed || confirm_track {
+                            // Очередь Soloist могла измениться — перечитаем
+                            // её пораньше, чтобы предзагрузка не отстала.
+                            self.upcoming_at = Instant::now() - Duration::from_secs(60);
                             // «Очистить очередь»: Spotify сам удалять из очереди
                             // не умеет, поэтому когда текущий трек доиграл и
                             // переключился следующий — сразу ставим паузу.
@@ -2818,6 +2913,7 @@ impl App {
                 api::Evt::Player(None) => {
                     self.state_pending = false;
                     self.playing = false;
+                    self.pending_confirm = None;
                 }
                 api::Evt::Error(e) => {
                     // Ошибка автоматического опроса по дневной квоте — не повод
@@ -2943,7 +3039,124 @@ impl App {
                 }
             }
         }
+        // Предзагрузка следующего трека: очередь Soloist читаем в фоне
+        // (без Web API), обложку тянем заранее, а когда текущий трек
+        // доиграл — сразу показываем следующий, не дожидаясь опроса.
+        while let Ok((list, real)) = self.upcoming_rx.try_recv() {
+            self.upcoming_pending = false;
+            self.upcoming = list;
+            self.real_dur = real;
+        }
+        if self.playing && self.upcoming_at.elapsed() >= Duration::from_secs(3) {
+            self.refresh_upcoming();
+        }
+        self.maybe_roll_next();
+        self.sync_prefetch();
         self.sync_discord();
+    }
+
+    /// Кандидат на следующий трек: начало локальной очереди (если она
+    /// активна и не DJ), иначе ближайший трек из очереди Soloist.
+    fn next_candidate(&self) -> Option<api::Track> {
+        let cur = self.now.as_ref().map(|t| t.uri.as_str());
+        if !self.dj && self.queue_local {
+            if let Some(t) = self.queue.iter().find(|q| Some(q.uri.as_str()) != cur) {
+                return Some(t.clone());
+            }
+        }
+        self.upcoming
+            .iter()
+            .find(|q| Some(q.uri.as_str()) != cur)
+            .cloned()
+    }
+
+    /// Запросить у Soloist ближайшие треки очереди (в фоне, без Web API).
+    fn refresh_upcoming(&mut self) {
+        if self.upcoming_pending {
+            return;
+        }
+        self.upcoming_pending = true;
+        self.upcoming_at = Instant::now();
+        let tx = self.upcoming_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let list: Vec<api::Track> = player::queue_upcoming(3)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Self::track_from_queue_item)
+                .collect();
+            let real = player::now_playback();
+            let _ = tx.send((list, real));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Длительность текущего трека для расчёта его конца: настоящая
+    /// длительность воспроизведения из Soloist, если она уже известна для
+    /// этого трека, иначе длительность из Web API.
+    fn play_dur(&self) -> u32 {
+        if let Some((uri, ms)) = &self.real_dur {
+            if self.now.as_ref().map(|t| &t.uri) == Some(uri) && *ms > 0 {
+                return *ms;
+            }
+        }
+        self.dur
+    }
+
+    /// Заранее загрузить обложку следующего трека: к концу текущего она
+    /// уже лежит в кэше текстур и рисуется без ожидания сети.
+    fn sync_prefetch(&mut self) {
+        if let Some(t) = self.next_candidate() {
+            self.want_image(t.image_big.clone());
+            self.want_image(t.image.clone());
+        }
+    }
+
+    /// Текущий трек доиграл, а следующий уже известен — показываем его
+    /// сразу (позиция с нуля, обложка из кэша), пока Spotify не пришлёт
+    /// подтверждение. Побочные эффекты смены трека (история, «недавно»,
+    /// локальная очередь, умное перемешивание) выполнит Evt::Player.
+    fn maybe_roll_next(&mut self) {
+        let dur = self.play_dur() as u64;
+        if !self.playing
+            || self.dj
+            || self.seeking
+            || self.dj_talk
+            || !self.playback_ours
+            || dur == 0
+            || self.pending_confirm.is_some()
+            || self.queue_force.is_some()
+        {
+            return;
+        }
+        if self
+            .seek_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(cur) = self.now.clone() else {
+            return;
+        };
+        let elapsed = self.pos as u64 + self.pos_at.elapsed().as_millis() as u64;
+        if elapsed < dur {
+            return;
+        }
+        let Some(next) = self.next_candidate() else {
+            return;
+        };
+        if next.uri == cur.uri || next.duration_ms == 0 {
+            return;
+        }
+        self.now = Some(next.clone());
+        self.dur = next.duration_ms.max(1);
+        self.pos = 0;
+        self.pos_at = Instant::now();
+        self.pending_confirm = Some((next.uri.clone(), cur.uri, Instant::now()));
+        self.want_image(next.image_big.clone());
+        self.upcoming_at = Instant::now() - Duration::from_secs(60);
+        self.poll_soon();
     }
 
     /// Синхронизировать Discord Rich Presence с текущим треком и настройками.
@@ -3053,6 +3266,7 @@ impl App {
         self.smart_mark = 0;
         self.queue_local = false;
         self.queue_force = None;
+        self.pending_confirm = None;
         self.queue_dragging = None;
         self.dj = true;
         self.ctrl(api::Req::Dj(device));
@@ -3574,8 +3788,10 @@ impl App {
         self.queue.clear();
         self.queue_local = false;
         self.queue_force = None;
+        self.pending_confirm = None;
         self.queue_dragging = None;
         self.queue_stop = false;
+        self.upcoming_at = Instant::now() - Duration::from_secs(60);
         self.dur = t.duration_ms;
         self.want_image(t.image_big.clone());
         self.now = Some(t.clone());
@@ -10303,6 +10519,7 @@ impl App {
             self.queue_local = false;
         }
         self.dj = false;
+        self.pending_confirm = None;
         self.now = Some(front.clone());
         self.dur = front.duration_ms.max(1);
         self.pos = 0;
@@ -10316,6 +10533,7 @@ impl App {
         }
         self.push_recent(&front);
         self.queue_force = Some((front.uri.clone(), Instant::now()));
+        self.upcoming_at = Instant::now() - Duration::from_secs(60);
         self.ctrl(api::Req::Play {
             device,
             uris: Some(uris),
@@ -10336,29 +10554,7 @@ impl App {
             let items = player::queue_upcoming(40)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|q| {
-                    let artist_names: Vec<String> = q
-                        .artists
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    api::Track {
-                        uri: q.uri,
-                        name: q.name,
-                        artists: q.artists,
-                        album: q.album,
-                        image: q.image.clone(),
-                        image_big: q.image,
-                        duration_ms: q.duration_ms,
-                        release_year: None,
-                        artist_id: None,
-                        artist_names,
-                        artist_ids: Vec::new(),
-                        album_id: None,
-                        explicit: false,
-                    }
-                })
+                .map(Self::track_from_queue_item)
                 .collect::<Vec<_>>();
             let _ = tx.send(items);
             ctx.request_repaint();
@@ -14409,14 +14605,43 @@ impl eframe::App for App {
             // даже если главное окно свёрнуто.
             let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)) || self.mini_open;
             let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+            let mut near_end: Option<u64> = None;
             if (!minimized || self.mini_open) && self.device_id.is_some() {
+                // Конец трека близко: к этому моменту позиция в self.pos
+                // могла устареть на пару секунд (опрос раз в 2.5 с), поэтому
+                // перед самым концом спрашиваем чаще — иначе оптимистичное
+                // переключение запоздает на величину этого отставания.
+                let play_dur = self.play_dur();
+                near_end = if self.playing
+                    && !self.dj
+                    && !self.dj_talk
+                    && !self.seeking
+                    && self.pending_confirm.is_none()
+                    && play_dur > 0
+                {
+                    let p = self.pos as u64 + self.pos_at.elapsed().as_millis() as u64;
+                    let left = (play_dur as u64).saturating_sub(p);
+                    if left < 3500 && self.next_candidate().is_some() {
+                        Some(left)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 // Опрос — главный расход квоты Spotify. Пока окно в фокусе,
                 // спрашиваем часто (позицию и трек); в фоне — редко, а когда
                 // окно свёрнуто, не спрашиваем вовсе.
                 let interval = if self.fast_poll {
                     Duration::from_millis(1200)
+                } else if self.pending_confirm.is_some() {
+                    // Ждём подтверждения следующего трека — опрашиваем чаще,
+                    // пока Spotify не сообщит, что заиграл именно он.
+                    Duration::from_millis(400)
                 } else if !focused {
                     Duration::from_secs(12)
+                } else if near_end.is_some() {
+                    Duration::from_millis(450)
                 } else if self.dj && self.playing {
                     // DJ проговаривает вставки между треками — их надо успеть поймать.
                     Duration::from_millis(1500)
@@ -14444,6 +14669,13 @@ impl eframe::App for App {
                 self.ctrl(api::Req::Devices);
             }
             ctx.request_repaint_after(Duration::from_millis(250));
+            // Конец трека: просыпаемся ровно к нему, чтобы сразу показать
+            // заранее загруженный следующий трек, не дожидаясь тика в 250 мс.
+            if let Some(left) = near_end {
+                if left > 0 && left < 1500 {
+                    ctx.request_repaint_after(Duration::from_millis(left + 15));
+                }
+            }
         }
     }
 }

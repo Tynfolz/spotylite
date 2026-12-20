@@ -158,7 +158,10 @@ pub struct QueueItem {
     pub name: String,
     pub artists: String,
     pub album: String,
+    /// Обложка для списков (средний размер).
     pub image: Option<String>,
+    /// Крупная обложка — та же, что отдаёт Web API для «Сейчас играет».
+    pub image_big: Option<String>,
     pub duration_ms: u32,
 }
 
@@ -226,20 +229,28 @@ pub fn queue_upcoming(limit: usize) -> Result<Vec<QueueItem>, String> {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
-        let image = dec
+        let covers = dec
             .and_then(|d| d.get("visual_identity"))
             .and_then(|v| v.get("cover"))
-            .and_then(|c| c.as_array())
-            .and_then(|a| {
-                a.iter()
-                    .find(|c| {
-                        c.get("size").and_then(|s| s.as_str()) == Some("default")
-                    })
-                    .or_else(|| a.first())
-            })
-            .and_then(|c| c.get("url"))
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
+            .and_then(|c| c.as_array());
+        let cover = |size: &str| -> Option<String> {
+            covers?
+                .iter()
+                .find(|c| c.get("size").and_then(|s| s.as_str()) == Some(size))
+                .and_then(|c| c.get("url"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        };
+        let image = cover("default").or_else(|| {
+            covers
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("url"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        });
+        let image_big = cover("xlarge")
+            .or_else(|| cover("large"))
+            .or_else(|| image.clone());
         let duration_ms = attr("playback")
             .and_then(|p| p.get("duration_ms"))
             .and_then(|x| x.as_u64())
@@ -255,10 +266,33 @@ pub fn queue_upcoming(limit: usize) -> Result<Vec<QueueItem>, String> {
             artists,
             album,
             image,
+            image_big,
             duration_ms,
         });
     }
     Ok(out)
+}
+
+/// Текущий трек и его настоящая длительность воспроизведения по данным
+/// Soloist (`item.decorations.playback.duration_ms` в `now --json`, с
+/// запасным путём `item.playback.duration_ms`). Она может быть меньше
+/// `duration_ms` из Web API (на несколько секунд) — тогда трек кончается
+/// раньше, чем показывает плеер Web API, и рассчитывать конец трека для
+/// предзагрузки нужно именно по ней.
+pub fn now_playback() -> Option<(String, u32)> {
+    let v = ctl_json(&["now", "--json"]).ok()?;
+    let item = v.get("item")?;
+    let uri = item.get("uri")?.as_str()?.to_string();
+    let dur = item
+        .get("decorations")
+        .and_then(|d| d.get("playback"))
+        .or_else(|| item.get("playback"))
+        .and_then(|p| p.get("duration_ms"))
+        .and_then(|x| x.as_u64())? as u32;
+    if uri.is_empty() || dur == 0 {
+        return None;
+    }
+    Some((uri, dur))
 }
 
 fn cache_dir() -> PathBuf {
