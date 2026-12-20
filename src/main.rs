@@ -265,8 +265,15 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "1.0.1",
+        "1.0.2",
         "сейчас",
+        &[
+            "В Discord Rich Presence теперь передаётся обложка трека: она показывается большой картинкой рядом с названием и исполнителем, а при наведении — название альбома. Discord сам проксирует изображение из Spotify.",
+        ],
+    ),
+    (
+        "1.0.1",
+        "ранее",
         &[
             "Исправлено отображение активности в Discord: статус «слушает spotylite» отправлялся раньше, чем Discord завершал подключение, и терялся. Теперь плеер дожидается готовности Discord и показывает трек с таймером, а после перезапуска Discord сам переподключается и возвращает статус.",
         ],
@@ -2842,7 +2849,7 @@ impl App {
     fn sync_discord(&mut self) {
         let enabled = self.settings.discord_rpc
             && !self.settings.discord_client_id.trim().is_empty();
-        let (uri, playing, title, artists, dur, pos) = match &self.now {
+        let (uri, playing, title, artists, album, image, dur, pos) = match &self.now {
             Some(t) => {
                 let dur = if self.dur > 0 { self.dur } else { t.duration_ms };
                 (
@@ -2850,21 +2857,33 @@ impl App {
                     self.playing,
                     t.name.clone(),
                     t.artists.clone(),
+                    t.album.clone(),
+                    t.image_big.clone().or_else(|| t.image.clone()),
                     dur,
                     self.shown_pos(),
                 )
             }
-            None => (String::new(), false, String::new(), String::new(), 0, 0),
+            None => (
+                String::new(),
+                false,
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                0,
+                0,
+            ),
         };
         let pos_bucket = if playing { pos / 15_000 } else { 0 };
         let sig = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             enabled,
             self.settings.discord_client_id.trim(),
             uri,
             playing,
             dur,
-            pos_bucket
+            pos_bucket,
+            image.as_deref().unwrap_or("")
         );
         if sig == self.discord_sig {
             return;
@@ -2877,6 +2896,8 @@ impl App {
                 &self.settings.discord_client_id,
                 &title,
                 &artists,
+                &album,
+                image.as_deref(),
                 dur,
                 pos,
                 playing,

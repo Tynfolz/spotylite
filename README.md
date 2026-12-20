@@ -89,9 +89,9 @@ cargo build --release
 
 Чтобы выпустить обновление:
 
-1. Поднять версию в `Cargo.toml` (например, `1.0.1`) и запись в `CHANGELOG` в `src/main.rs`.
+1. Поднять версию в `Cargo.toml` (например, `1.0.2`) и запись в `CHANGELOG` в `src/main.rs`.
 2. Собрать `cargo build --release`.
-3. Создать на GitHub релиз с тегом `v1.0.1` и прикрепить к нему `target\release\spotylite.exe` под именем `spotylite.exe`.
+3. Создать на GitHub релиз с тегом `v1.0.2` и прикрепить к нему `target\release\spotylite.exe` под именем `spotylite.exe`.
 
 Старые версии увидят релиз, скачают exe в `%LOCALAPPDATA%\MoyPleer\update`, а по кнопке «Обновить и перезапустить» временная копия плеера дождётся выхода старого процесса, подменит файл и запустит новую версию.
 

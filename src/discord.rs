@@ -36,12 +36,16 @@ pub enum Cmd {
     Quit,
 }
 
-/// Что показывать в Discord: тип «слушает», трек, исполнитель и таймер.
+/// Что показывать в Discord: тип «слушает», трек, исполнитель, обложка и таймер.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Presence {
     pub client_id: String,
     pub details: String,
     pub state: String,
+    /// Обложка трека (URL): Discord сам проксирует её в `mp:external/...`.
+    pub image: Option<String>,
+    /// Подсказка при наведении на обложку (альбом или название плеера).
+    pub image_text: String,
     pub start: Option<u64>,
     pub end: Option<u64>,
 }
@@ -53,6 +57,8 @@ impl Presence {
         client_id: &str,
         title: &str,
         artist: &str,
+        album: &str,
+        image: Option<&str>,
         duration_ms: u32,
         pos_ms: u32,
         playing: bool,
@@ -79,10 +85,24 @@ impl Presence {
         } else {
             artist.trim().to_string()
         };
+        // Обложку отдаём как есть (обычно https://i.scdn.co/image/...):
+        // Discord при получении сам заменяет URL на проксированный
+        // `mp:external/...`, так что заранее её резолвить не нужно.
+        let image = image
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let image_text = if album.trim().is_empty() {
+            "spotylite".to_string()
+        } else {
+            album.trim().to_string()
+        };
         Self {
             client_id: client_id.trim().to_string(),
             details,
             state,
+            image,
+            image_text,
             start,
             end,
         }
@@ -406,6 +426,20 @@ fn build_activity(p: &Presence) -> serde_json::Value {
         "state".into(),
         serde_json::json!(truncate_chars(&p.state, 128)),
     );
+    // Обложка трека: Discord принимает URL или ключ ассета (до 313 символов)
+    // и сам проксирует внешнюю картинку. Слишком длинный адрес не шлём,
+    // чтобы не сломать весь статус.
+    if let Some(image) = p.image.as_deref() {
+        if image.chars().count() <= 313 {
+            a.insert(
+                "assets".into(),
+                serde_json::json!({
+                    "large_image": image,
+                    "large_text": truncate_chars(&p.image_text, 128),
+                }),
+            );
+        }
+    }
     if let (Some(start), Some(end)) = (p.start, p.end) {
         if end > start {
             a.insert(
