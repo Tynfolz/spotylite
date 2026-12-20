@@ -1,15 +1,33 @@
-//! Discord Rich Presence через локальный IPC Discord (именованные каналы
+﻿//! Discord Rich Presence через локальный IPC Discord (именованные каналы
 //! `\\.\pipe\discord-ipc-N`). Без сторонних библиотек: только std и serde_json.
 //!
 //! Работает в отдельном потоке. Интерфейс присылает «желаемый» статус
-//! (`Cmd::Update`), а поток сам подключается к Discord, шлёт handshake и
-//! `SET_ACTIVITY`, переподключается после перезапуска Discord и очищает
-//! статус при выключении настройки или выходе из приложения.
+//! (`Cmd::Update`), а поток сам подключается к Discord, шлёт handshake,
+//! дожидается `READY`, отправляет `SET_ACTIVITY`, переподключается после
+//! перезапуска Discord и очищает статус при выключении настройки или выходе
+//! из приложения.
 
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Сколько ждём ответа Discord на handshake или `SET_ACTIVITY`.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn PeekNamedPipe(
+        pipe: *mut c_void,
+        buffer: *mut c_void,
+        buffer_size: u32,
+        bytes_read: *mut u32,
+        total_bytes_avail: *mut u32,
+        bytes_left_this_message: *mut u32,
+    ) -> i32;
+}
 
 pub enum Cmd {
     /// Показать статус (`Some`) или очистить его (`None`).
@@ -108,7 +126,18 @@ fn run(rx: Receiver<Cmd>) {
                 desired = p.filter(|p| !p.client_id.is_empty());
             }
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                // Пока статус не меняется, присматриваем за соединением:
+                // ответить на PING и заметить, что Discord перезапустили.
+                if let Some(f) = stream.as_mut() {
+                    if poll_connection(f).is_err() {
+                        stream = None;
+                        sent = None;
+                        connected_client.clear();
+                        retry_at = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
         }
 
         let Some(want) = desired.clone() else {
@@ -171,7 +200,8 @@ fn run(rx: Receiver<Cmd>) {
     }
 }
 
-/// Подключиться к первому свободному каналу Discord и отправить handshake.
+/// Подключиться к первому свободному каналу Discord, отправить handshake
+/// и дождаться `READY`.
 fn connect(client_id: &str) -> Option<File> {
     for i in 0..10 {
         let path = format!(r"\\.\pipe\discord-ipc-{i}");
@@ -179,11 +209,57 @@ fn connect(client_id: &str) -> Option<File> {
             continue;
         };
         let handshake = serde_json::json!({ "v": 1, "client_id": client_id }).to_string();
-        if write_frame(&mut f, 0, &handshake).is_ok() {
+        if write_frame(&mut f, 0, &handshake).is_err() {
+            continue;
+        }
+        if wait_ready(&mut f) {
             return Some(f);
         }
     }
     None
+}
+
+/// Дождаться `READY` после handshake. Discord не обрабатывает `SET_ACTIVITY`,
+/// отправленный вдогонку handshake: пока handshake не завершён, такой кадр
+/// теряется, и активность не появляется.
+fn wait_ready(f: &mut File) -> bool {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        let Ok((op, body)) = read_frame(f, deadline) else {
+            return false;
+        };
+        match op {
+            1 => {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    continue;
+                };
+                match v.get("evt").and_then(|e| e.as_str()) {
+                    Some("READY") => return true,
+                    Some("ERROR") => return false,
+                    _ => {}
+                }
+            }
+            2 => return false,
+            3 => {
+                // PING — отвечаем PONG.
+                let _ = write_frame(f, 4, &body);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Проверить соединение, пока статус не меняется: дочитать и обработать
+/// накопившиеся кадры (PING → PONG). Ошибка означает, что канал закрыт.
+fn poll_connection(f: &mut File) -> std::io::Result<()> {
+    while readable(f)? {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (op, body) = read_frame(f, deadline)?;
+        if op == 3 {
+            write_frame(f, 4, &body)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_frame(f: &mut File, op: u32, json: &str) -> std::io::Result<()> {
@@ -196,9 +272,64 @@ fn write_frame(f: &mut File, op: u32, json: &str) -> std::io::Result<()> {
     f.flush()
 }
 
-fn read_frame(f: &mut File) -> std::io::Result<(u32, String)> {
+/// Есть ли в канале непрочитанные данные. Не блокируется; ошибка означает,
+/// что канал закрыт.
+fn readable(f: &File) -> std::io::Result<bool> {
+    let mut avail: u32 = 0;
+    let ok = unsafe {
+        PeekNamedPipe(
+            f.as_raw_handle() as *mut c_void,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut avail,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(avail > 0)
+}
+
+/// Дождаться данных в канале до `deadline`.
+fn wait_readable(f: &File, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        if readable(f)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Discord IPC не отвечает",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn read_exact_until(f: &mut File, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        wait_readable(f, deadline)?;
+        match f.read(&mut buf[pos..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Discord закрыл соединение",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_frame(f: &mut File, deadline: Instant) -> std::io::Result<(u32, String)> {
     let mut hdr = [0u8; 8];
-    f.read_exact(&mut hdr)?;
+    read_exact_until(f, &mut hdr, deadline)?;
     let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
     if len > 4 * 1024 * 1024 {
@@ -208,12 +339,13 @@ fn read_frame(f: &mut File) -> std::io::Result<(u32, String)> {
         ));
     }
     let mut body = vec![0u8; len];
-    f.read_exact(&mut body)?;
+    read_exact_until(f, &mut body, deadline)?;
     Ok((op, String::from_utf8_lossy(&body).into_owned()))
 }
 
 /// Отправить `SET_ACTIVITY` и дождаться ответа на него (Discord присылает
-/// также READY и события — пропускаем всё, кроме ответа с нашим nonce).
+/// также события и PING — отвечаем PONG и пропускаем всё, кроме ответа
+/// с нашим nonce).
 fn send_activity(
     f: &mut File,
     activity: &serde_json::Value,
@@ -229,32 +361,37 @@ fn send_activity(
         "nonce": nonce_s,
     });
     write_frame(f, 1, &payload.to_string())?;
-    for _ in 0..8 {
-        let (op, body) = read_frame(f)?;
-        if op == 3 || op == 4 {
-            // CLOSE / PING с нашей стороны не ждём ничего полезного.
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "Discord закрыл соединение",
-            ));
-        }
-        if op != 1 {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
-            continue;
-        };
-        if v.get("nonce").and_then(|n| n.as_str()) == Some(nonce_s.as_str()) {
-            if v.get("evt").and_then(|e| e.as_str()) == Some("ERROR") {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        let (op, body) = read_frame(f, deadline)?;
+        match op {
+            3 => {
+                // PING от Discord — отвечаем PONG с тем же телом.
+                write_frame(f, 4, &body)?;
+            }
+            2 => {
                 return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("Discord RPC: {body}"),
+                    std::io::ErrorKind::ConnectionAborted,
+                    "Discord закрыл соединение",
                 ));
             }
-            return Ok(());
+            1 => {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+                    continue;
+                };
+                if v.get("nonce").and_then(|n| n.as_str()) == Some(nonce_s.as_str()) {
+                    if v.get("evt").and_then(|e| e.as_str()) == Some("ERROR") {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            format!("Discord RPC: {body}"),
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+            _ => {}
         }
     }
-    Ok(())
 }
 
 fn build_activity(p: &Presence) -> serde_json::Value {
