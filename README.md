@@ -1,13 +1,14 @@
 # spotylite
 
 **Нативный десктоп-плеер Spotify для Windows** — Rust + egui, русский тёмный интерфейс, живые витрины «Винил», «Постер» и «Волны», синхронный текст песни, чат с DJ и голосовой ввод.
-Звук играет официальный **Spotify Soloist**, а управление идёт через **Spotify Web API**.
+Звук играет официальный **Spotify Soloist**, а управление идёт через **Spotify Web API**. Плеер лёгкий — **около 150 МБ оперативной памяти**.
 
 [![Последний релиз](https://img.shields.io/github/v/release/Tynfolz/spotylite?style=flat-square&color=1db954&label=release)](https://github.com/Tynfolz/spotylite/releases/latest)
 [![Скачивания](https://img.shields.io/github/downloads/Tynfolz/spotylite/total?style=flat-square&color=1db954&label=downloads)](https://github.com/Tynfolz/spotylite/releases)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)](#требования)
 [![Rust](https://img.shields.io/badge/Rust-stable-DEA584?style=flat-square&logo=rust&logoColor=white)](#сборка-и-запуск)
 [![egui](https://img.shields.io/badge/UI-egui-1db954?style=flat-square)](https://github.com/emilk/egui)
+![ОЗУ ~150 МБ](https://img.shields.io/badge/RAM-~150%20MB-1db954?style=flat-square)
 
 ![Главная](docs/shots/home.png)
 
@@ -17,6 +18,7 @@
 
 | | Фишка | Что умеет |
 |---|---|---|
+| 🪶 | **Лёгкий — около 150 МБ ОЗУ** | Нативный Rust + egui без Electron и встроенного браузера: плеер со всеми витринами, спектром, текстом и чатом с DJ занимает около 150 МБ оперативной памяти. |
 | 🎛 | **Три витрины «Сейчас играет»** | **«Винил»** — крутящаяся пластинка с бороздками, бликом, шпинделем и тонармом, который следит за прогрессом. **«Постер»** — кинематографичная типографика и наклонённые «полароиды» с обложкой и фото исполнителя. **«Волны»** — 96 столбиков живого спектра вокруг винила. |
 | 🎨 | **Фоны и оформление на лету** | Для каждой витрины — обложка трека, фото исполнителя, своё изображение или тематический фон (дерево, пробковая доска, море с луной и закатом). Основной цвет и акцент меняются сразу: 8 тёмных тем, палитра или HEX-код. |
 | ⚡ | **Мгновенное переключение треков** | Пока играет текущий трек, плеер заранее узнаёт следующий и загружает его обложку в кэш. Момент окончания считается по настоящей длительности Soloist — следующий трек появляется без задержки и мигания. |
