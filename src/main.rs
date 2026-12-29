@@ -266,8 +266,15 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "1.0.5",
+        "1.0.6",
         "сейчас",
+        &[
+            "Корейский язык: добавлен запасной шрифт Malgun Gothic — корейские названия треков, имена исполнителей и текст песен теперь отображаются нормально, а не квадратиками.",
+        ],
+    ),
+    (
+        "1.0.5",
+        "ранее",
         &[
             "«Что нового»: длинные строки теперь переносятся по ширине окна — история версий читается целиком, ничего не обрезается.",
         ],
@@ -14516,6 +14523,25 @@ fn style(ctx: &egui::Context) {
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .push("sym".to_owned());
+    }
+    // Корейский запасной шрифт: в Segoe UI нет хангыля, поэтому корейские
+    // названия треков, имена исполнителей и текст песен иначе превращаются
+    // в квадратики.
+    if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\malgun.ttf") {
+        fonts.font_data.insert(
+            "kr".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(data)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("kr".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("kr".to_owned());
     }
     ctx.set_fonts(fonts);
 
