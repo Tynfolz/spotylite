@@ -1013,9 +1013,7 @@ struct CacheFile<T> {
 }
 
 fn cache_path(name: &str) -> std::path::PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(base)
-        .join("MoyPleer")
+    crate::paths::local_dir()
         .join("cache")
         .join(format!("{name}.json"))
 }
@@ -1383,14 +1381,14 @@ impl Api {
                     return Err(
                         "Spotify отклонил команду: трек или плейлист недоступен в твоём \
                          регионе (либо нужен Premium). Включи VPN или впиши прокси в \
-                         %APPDATA%\\MoyPleer\\proxy.txt и перезапусти."
+                         %APPDATA%\\spotylite\\proxy.txt и перезапусти."
                             .into(),
                     );
                 }
                 if text.contains("unavailable in this country") {
                     return Err(
                         "Spotify не работает из этой страны. Включи VPN или впиши прокси \
-                         в файл %APPDATA%\\MoyPleer\\proxy.txt (или в SPOTYLITE_PROXY) и перезапусти."
+                         в файл %APPDATA%\\spotylite\\proxy.txt (или в SPOTYLITE_PROXY) и перезапусти."
                             .into(),
                     );
                 }
@@ -1947,7 +1945,7 @@ fn deezer_get(cl: &reqwest::blocking::Client, url: &str) -> Option<serde_json::V
     let resp = cl
         .get(url)
         .timeout(Duration::from_secs(8))
-        .header("User-Agent", "MoyPleer/1.0 (https://github.com/Tynfolz)")
+        .header("User-Agent", "spotylite/1.0 (https://github.com/Tynfolz)")
         .send()
         .ok()?
         .error_for_status()

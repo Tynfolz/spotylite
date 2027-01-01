@@ -27,8 +27,7 @@ pub struct Tokens {
 }
 
 fn cfg_dir() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    let dir = std::path::PathBuf::from(base).join("MoyPleer");
+    let dir = crate::paths::roaming_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

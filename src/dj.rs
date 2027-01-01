@@ -3,7 +3,7 @@
 //! Голосовой ввод работает без внешних сервисов: микрофон пишется через WASAPI
 //! (как и спектр в `visualizer.rs`), затем распознаётся локальным whisper.cpp.
 //! Бинарник whisper и модель скачиваются один раз в
-//! `%LOCALAPPDATA%\MoyPleer\speech`.
+//! `%LOCALAPPDATA%\spotylite\speech`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,8 +72,7 @@ pub fn start_voice(tx: Sender<VoiceEvt>, stop: Arc<AtomicBool>) {
 }
 
 fn speech_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("MoyPleer").join("speech")
+    crate::paths::local_dir().join("speech")
 }
 
 fn whisper_exe() -> PathBuf {

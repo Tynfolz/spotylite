@@ -5,6 +5,7 @@ mod discord;
 mod dj;
 mod net;
 mod oauth;
+mod paths;
 mod player;
 mod shell;
 mod update;
@@ -266,8 +267,15 @@ const MINI_MAX_H: f32 = 220.0;
 /// История изменений для вкладки «Что нового».
 const CHANGELOG: &[(&str, &str, &[&str])] = &[
     (
-        "1.0.6",
+        "1.0.7",
         "сейчас",
+        &[
+            "Папки данных переименованы из MoyPleer в spotylite: %APPDATA%\\spotylite и %LOCALAPPDATA%\\spotylite. При первом запуске старые папки переименовываются автоматически — вход в Spotify, настройки, история, кэш и голосовой ввод сохраняются.",
+        ],
+    ),
+    (
+        "1.0.6",
+        "ранее",
         &[
             "Корейский язык: добавлен запасной шрифт Malgun Gothic — корейские названия треков, имена исполнителей и текст песен теперь отображаются нормально, а не квадратиками.",
         ],
@@ -292,7 +300,7 @@ const CHANGELOG: &[(&str, &str, &[&str])] = &[
         "ранее",
         &[
             "Чат с DJ: зажмите кнопку DJ (в нижней панели или мини-плеере) — поверх окна откроется чат. Напишите или скажите голосом, что нужно: «включи Кино», «поставь что-нибудь весёлое», «добавь в очередь Мельницу», «пауза», «продолжи», «следующий», «предыдущий», «громче», «тише», «громкость 40», «перемешай», «умное перемешивание», «включи похожее», «мне нравится», «что играет», «включи диджея» и другое — полный список по слову «помощь». Короткий клик по DJ, как и раньше, включает Spotify DJ.",
-            "Голосовой ввод в чате: нажмите микрофон и говорите — запись с микрофона (WASAPI) и локальное распознавание речи (whisper.cpp) работают без интернет-сервисов. В первый раз плеер сам скачает распознаватель и модель (~68 МБ) в %LOCALAPPDATA%\\MoyPleer\\speech, распознанная фраза сразу отправляется DJ.",
+            "Голосовой ввод в чате: нажмите микрофон и говорите — запись с микрофона (WASAPI) и локальное распознавание речи (whisper.cpp) работают без интернет-сервисов. В первый раз плеер сам скачает распознаватель и модель (~68 МБ) в %LOCALAPPDATA%\\spotylite\\speech, распознанная фраза сразу отправляется DJ.",
         ],
     ),
     (
@@ -788,7 +796,7 @@ struct BackdropPref {
     file: String,
 }
 
-/// Настройки приложения — хранятся в `%APPDATA%\MoyPleer\settings.json`.
+/// Настройки приложения — хранятся в `%APPDATA%\spotylite\settings.json`.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Settings {
@@ -949,15 +957,13 @@ impl Default for Settings {
 }
 
 fn settings_file() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(base).join("MoyPleer").join("settings.json")
+    crate::paths::roaming_dir().join("settings.json")
 }
 
 /// История прослушивания для вкладки «Недавно». Spotify Web API отдаёт
 /// `/me/player/recently-played` из России 403, поэтому копим её сами.
 fn recent_file() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    std::path::PathBuf::from(base).join("MoyPleer").join("recent.json")
+    crate::paths::roaming_dir().join("recent.json")
 }
 
 fn load_recent() -> Vec<api::Track> {

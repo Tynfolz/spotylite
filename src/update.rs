@@ -46,8 +46,7 @@ fn api_url() -> String {
 
 /// Папка для скачанного обновления и временного установщика.
 pub fn update_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("MoyPleer").join("update")
+    crate::paths::local_dir().join("update")
 }
 
 fn user_agent() -> String {

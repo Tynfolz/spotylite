@@ -59,9 +59,7 @@ fn now_ms() -> u64 {
 }
 
 fn pid_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base)
-        .join("MoyPleer")
+    crate::paths::local_dir()
         .join("soloist")
         .join("data")
         .join("soloist.pid")

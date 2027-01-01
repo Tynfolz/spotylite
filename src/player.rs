@@ -91,13 +91,11 @@ pub enum Cmd {
 }
 
 fn local_base() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("MoyPleer")
+    crate::paths::local_dir()
 }
 
 fn app_base() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("MoyPleer")
+    crate::paths::roaming_dir()
 }
 
 pub fn bin_path() -> PathBuf {

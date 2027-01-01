@@ -2,9 +2,8 @@
 //!
 //! Spotify Web API из некоторых сетей может быть недоступен. Тогда достаточно
 //! указать прокси — либо переменной окружения `SPOTYLITE_PROXY`, либо файлом
-//! `%APPDATA%\MoyPleer\proxy.txt` (одна строка, например `socks5h://127.0.0.1:1080`).
+//! `%APPDATA%\spotylite\proxy.txt` (одна строка, например `socks5h://127.0.0.1:1080`).
 //! Звук при этом идёт напрямую через Soloist и прокси не нужен.
-use std::path::PathBuf;
 use std::time::Duration;
 
 pub fn client(timeout: Duration) -> reqwest::blocking::Client {
@@ -68,8 +67,7 @@ fn proxy_url() -> Option<String> {
             return Some(p);
         }
     }
-    let base = std::env::var("APPDATA").ok()?;
-    let path = PathBuf::from(base).join("MoyPleer").join("proxy.txt");
+    let path = crate::paths::roaming_dir().join("proxy.txt");
     let text = std::fs::read_to_string(path).ok()?;
     let text = text.trim();
     if text.is_empty() || text.starts_with('#') {
